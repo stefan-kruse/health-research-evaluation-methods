@@ -1,0 +1,1057 @@
+---
+title: "Telemonitoring bei Herzinsuffizienz: datenbasiert parametrisiertes Markov-Modell"
+subtitle: "Modul 04.2 · Empirisch informierte Kosten-Nutzwert-Analyse und PSA"
+author: "Didaktische Fallstudie"
+lang: de
+format:
+  html:
+    theme: cosmo
+    code-fold: false
+    toc: true
+    toc-location: right
+    toc-depth: 3
+    embed-resources: true
+    toc-expand: true
+    number-sections: true
+  pdf:
+    pdf-engine: xelatex
+    toc: true
+    toc-depth: 3
+    number-sections: true
+execute:
+  echo: true
+  warning: true
+  message: false
+  error: false
+  fig-width: 9
+  fig-height: 5
+---
+
+# Datenbasis und Grenzen
+Alle Versichertendaten, Krankenhausaufnahmen und Kosten in diesem Beispiel sind **synthetische Daten**. Anders als im theoretischen Markov-Modell werden die Übergangswahrscheinlichkeiten, Kosten und Programmeffekte hier (teilweise) aus diesen empirischen Daten geschätzt (und nicht auf Annahmen basierend festgelegt).
+
+Da die Daten jedoch nur den Zeitraum 2023 bis 2025 abdecken, müssen wir für die längerfristige Entwicklung und die Lebensqualität der Versicherten zusätzliche Annahmen treffen. Das Modell dient der methodischen Veranschaulichung und erlaubt keine Aussagen über die tatsächliche Wirksamkeit oder Wirtschaftlichkeit von Telemonitoring.
+
+**Ausführung:** Lege das Skript in `analysis/04-health-economic-modeling/` des GitHub-Repositories. Die vier CSV-Dateien liegen in `data/`.
+
+
+# Forschungsfrage und Lernziele
+
+**Entscheidung:** Rechtfertigen vermiedene Hospitalisierungen und zusätzliche qualitätsadjustierte Lebensjahre (QALYs) die Kosten der telemedizinischen Betreuung bei Herzinsuffizienz? Wir vergleichen dieselbe Ausgangskohorte unter zwei hypothetischen Strategien: Regelversorgung allein und Regelversorgung mit Telemonitoring.
+
+| Modellbestandteil | Festlegung |
+|---|---|
+| Perspektive | Näherungsweise gesetzliche Krankenversicherung (GKV), ergänzt um QALYs |
+| Zeithorizont | Zehn Jahreszyklen |
+| Zustände | Ohne HF-Aufnahme im Jahreszustand (Stabil), mindestens eine HF-Aufnahme (Hospitalisierung), Tod |
+| Ausgangskohorte | Beobachtete Verteilung nach HF-Aufnahmen 2024 |
+| Diskontierung | 3 % jährlich für Kosten und QALYs, illustrativ |
+| Bewertung | Inkrementelle Kosten und QALYs; NMB bei hypothetischen 50.000 €/QALY |
+
+Im theoretischen Markov-Modell haben wir die Übergangswahrscheinlichkeiten, Kosten und Programmwirkungen vorgegeben. In diesem Modell leiten wir diese Größen soweit wie möglich aus den synthetischen Versichertendaten ab. Allerdings müssen wir weiterhin Annahmen darüber treffen, wie sich die Lebensqualität der Versicherten entwickelt und ob die beobachteten Zusammenhänge auch langfristig bestehen bleiben.
+
+**Lernziele:** Nach diesem Modul kannst du Datenparameter von Modellannahmen unterscheiden, Übergangsmatrizen berechnen, ein Markov-Kohortenmodell simulieren, die Kosteneffektivität interpretieren und die Folgen unsicherer Eingaben mit deterministischer und probabilistischer Sensitivitätsanalyse (PSA) untersuchen.
+
+# Daten und Modellparameter vorbereiten
+
+## Pakete und Import
+
+Wir benötigen vier Datensätze: die Ausgangsmerkmale, das Jahrespanel, die Ereigniszeitdatei (u. a. Todesfälle) und einzelne Krankenhausfälle. Die Personen-ID verbindet die Quellen. Die Krankenhausfallkosten werden **nicht zusätzlich zu den GKV-Gesamtkosten addiert**, um Doppelzählung zu vermeiden.
+
+```{r}
+#| label: pakete
+pakete <- c("readr", "dplyr", "tidyr", "ggplot2", "knitr", "cobalt", "fixest")
+fehlend <- pakete[!vapply(pakete, requireNamespace, logical(1), quietly = TRUE)]
+if (length(fehlend)) {
+  stop("Bitte zunächst in R installieren: install.packages(c(",
+       paste(shQuote(fehlend), collapse = ", "), "))")
+}
+library(dplyr)
+library(ggplot2)
+options(dplyr.summarise.inform = FALSE)
+set.seed(20261019)
+```
+
+```{r}
+#| label: import
+
+# Im GitHub-Repository liegt data/ zwei Ebenen über diesem Skript.
+# Die anderen Pfade erlauben auch die bisherige lokale Ordnerstruktur.
+dateinamen <- c("01_versicherte_baseline.csv", "02_versichertenjahre_panel.csv",
+                "03_ereigniszeit_2025.csv", "04_krankenhausfaelle.csv")
+kandidaten <- c("../../data", "../data", "data")
+
+# Nur einen Ordner wählen, in dem alle vier Dateien vorhanden sind.
+vollstaendig <- sapply(kandidaten, function(pfad) {
+  all(file.exists(file.path(pfad, dateinamen)))
+})
+if (!any(vollstaendig)) {
+  stop("Die vier CSV-Dateien fehlen im data/- oder daten/-Ordner.")
+}
+datenpfad <- kandidaten[vollstaendig][1]
+quelle <- file.path(datenpfad, dateinamen)
+
+# Jede der vier CSV-Dateien wird genau einmal eingelesen.
+stamm <- readr::read_csv(quelle[1], show_col_types = FALSE)
+panel <- readr::read_csv(quelle[2], show_col_types = FALSE)
+ereignisse <- readr::read_csv(quelle[3], show_col_types = FALSE)
+faelle <- readr::read_csv(quelle[4], show_col_types = FALSE)
+
+# Die Funktion meldet fehlende Spalten, bevor ein späterer Analyseschritt scheitert.
+pruefe_spalten <- function(df, spalten, name) {
+  fehlen <- setdiff(spalten, names(df))
+  if (length(fehlen)) stop(name, ": fehlende Spalten: ", paste(fehlen, collapse = ", "))
+}
+pruefe_spalten(stamm, c("person_id", "teilnahme", "alter_2025", "geschlecht",
+   "nyha", "lvef_prozent", "diabetes", "niereninsuffizienz", "copd",
+   "hypertonie", "digitalzugang", "laendlich", "hf_hosp_2023", "hf_hosp_2024",
+   "gkv_kosten_2024_eur"), "stamm")
+pruefe_spalten(panel, c("person_id", "jahr", "hf_hospitalisierungen", "beobachtungstage",
+   "gkv_gesamtkosten_eur", "programmkosten_eur"), "panel")
+pruefe_spalten(ereignisse, c("person_id", "tod_2025", "erstes_hf_ereignis"), "ereignisse")
+pruefe_spalten(faelle, c("person_id", "jahr", "fallkosten_eur"), "faelle")
+
+stopifnot(!anyDuplicated(stamm$person_id),
+          !anyDuplicated(ereignisse$person_id),
+          !anyDuplicated(panel[c("person_id", "jahr")]))
+
+# Aus dem Panel wird nur das Programmjahr ausgewählt. transmute() behält
+# die ID und die benötigten Outcomes, deren Namen eindeutig 2025 bezeichnen.
+panel_2025 <- panel |>
+  filter(jahr == 2025) |>
+  transmute(person_id,
+            hf_hospitalisierungen_2025 = hf_hospitalisierungen,
+            beobachtungstage_2025 = beobachtungstage,
+            gkv_kosten_2025 = gkv_gesamtkosten_eur,
+            programmkosten_2025 = programmkosten_eur)
+
+# left_join() verbindet die Quellen über person_id und behält alle Baseline-Personen.
+analyse <- stamm |>
+  left_join(panel_2025, by = "person_id") |>
+  left_join(ereignisse |> select(person_id, tod_2025, erstes_hf_ereignis),
+            by = "person_id")
+
+pflicht <- c("teilnahme", "hf_hosp_2024", "hf_hospitalisierungen_2025",
+             "beobachtungstage_2025", "gkv_kosten_2025", "programmkosten_2025",
+             "tod_2025")
+stopifnot(nrow(analyse) == nrow(stamm))
+if (anyNA(analyse[pflicht])) stop("Fehlende Werte in den essenziellen Modellvariablen: bitte Daten prüfen.")
+stopifnot(all(analyse$teilnahme %in% c(0, 1)),
+          all(analyse$tod_2025 %in% c(0, 1)),
+          all(analyse$beobachtungstage_2025 > 0 & analyse$beobachtungstage_2025 <= 365),
+          all(analyse$hf_hospitalisierungen_2025 >= 0),
+          all(analyse$gkv_kosten_2025 >= 0),
+          all(analyse$programmkosten_2025 >= 0))
+
+knitr::kable(analyse |> count(teilnahme, name = "versicherte"),
+             caption = "Ausgangspopulation und tatsächliche Teilnahme")
+```
+
+## Datenkonsistenz
+
+Wir vergleichen die Zahl der einzelnen HF-Fälle im Jahr 2025 mit der Summe der jährlichen Aufnahmen und betrachten Beobachtungszeiten sowie Todesfälle. So erkennen wir Inkonsistenzen, bevor die Daten die Modellparameter bestimmen.
+
+```{r}
+#| label: fallkontrolle
+
+
+fall_2025 <- faelle |> 
+  filter(jahr == 2025)
+
+pruefung <- data.frame(kennzahl = c("HF-Fälle 2025: Falldatei", "HF-Fälle 2025: Panel",
+               "Todesfälle 2025", "Mittlere Beobachtungstage"),
+  wert = c(nrow(fall_2025), sum(analyse$hf_hospitalisierungen_2025),
+           sum(analyse$tod_2025), mean(analyse$beobachtungstage_2025)))
+knitr::kable(pruefung, digits = 2)
+
+if (nrow(fall_2025) != sum(analyse$hf_hospitalisierungen_2025)) {
+  warning("Fallzahlen stimmen nicht überein. Vor Kostenschätzung Datenabgleich durchführen!")
+}
+```
+
+# Programmeffekt aus Beobachtungsdaten schätzen
+
+Die Teilnahme ist nicht randomisiert. Um die Gruppen hinsichtlich beobachteter Ausgangsmerkmale vergleichbarer zu machen, schätzen wir wie in Modul 02.2 zunächst logistische Propensity Scores und verwenden stabilisierte IPTW-Gewichte.
+
+## Propensity Score und Gewichtung
+
+Ein Propensity Score ist die geschätzte Wahrscheinlichkeit einer Teilnahme gegeben die Ausgangsmerkmale. Eine teilnehmende Person mit seltenen Merkmalen erhält ein höheres Gewicht. Beispiel: Wenn 40 % teilnehmen und ihr persönlicher Score 0,10 beträgt, ist ihr stabilisiertes Gewicht 0,40 / 0,10 = 4.
+
+Wir begrenzen zunächst extrem kleine/große Scores auf 0,01 bzw. 0,99 und kappen anschließend die Gewichte am 1. und 99. Perzentil (Winsorisierung). Personen werden dabei nicht entfernt. Diese Begrenzung reduziert den Einfluss extremer Gewichte, kann aber auch die angestrebte Balance verändern. Daher prüfen wir sie anschließend.
+
+Die fiktive Einladungsschwelle und der Risikoscore bleiben wie in der Hauptspezifikation von Modul 02.2 zunächst außerhalb des PS-Modells. Ob sie ausreichend balanciert sind, prüfen wir separat.
+
+```{r}
+#| label: propensity-iptw
+
+ps_modell <- glm(teilnahme ~ alter_2025 + geschlecht + nyha + lvef_prozent +
+  diabetes + niereninsuffizienz + copd + hypertonie + digitalzugang +
+  laendlich + hf_hosp_2023 + hf_hosp_2024 + log1p(gkv_kosten_2024_eur), 
+  data = analyse, family = binomial())
+
+analyse$ps <- predict(ps_modell, type = "response")
+stopifnot(all(is.finite(analyse$ps)), all(analyse$ps >= 0 & analyse$ps <= 1))
+
+# Extrem kleine/große PS werden begrenzt, damit keine extremen Kehrwerte entstehen.
+ps_safe <- pmin(pmax(analyse$ps, .01), .99)
+
+# Anteil der Teilnehmenden in der gesamten Ausgangspopulation.
+p_teilnahme <- mean(analyse$teilnahme)
+
+# Stabilisierte ATE-Gewichte: p(T=1)/PS für Teilnehmende,
+# p(T=0)/(1-PS) für Kontrollen.
+analyse$w_iptw_roh <- ifelse(analyse$teilnahme == 1,
+  p_teilnahme / ps_safe,(1 - p_teilnahme) / (1 - ps_safe))
+
+# Winsorisieren am 1. und 99. Perzentil – verändert Gewichte, nicht Personenzahlen.
+grenzen_w <- quantile(analyse$w_iptw_roh, c(.01, .99), na.rm = TRUE)
+
+analyse$w_iptw <- pmin(pmax(analyse$w_iptw_roh, grenzen_w[1]), grenzen_w[2])
+stopifnot(all(is.finite(analyse$w_iptw)), all(analyse$w_iptw > 0))
+
+# Die ESS zeigt, wie viel Information eine gewichtete Stichprobe ungefähr enthält.
+# Je ungleicher die Gewichte, desto kleiner ist die effektive Fallzahl.
+ess <- function(w) sum(w)^2 / sum(w^2)
+
+gewichte_qc <- analyse |> group_by(teilnahme) |>
+  summarise(n = n(), 
+            ps_min = min(ps), 
+            ps_max = max(ps),
+            w_min = min(w_iptw), 
+            w_max = max(w_iptw),
+            ESS = ess(w_iptw), .groups = "drop")
+
+knitr::kable(gewichte_qc, digits = 3,
+             caption = "Propensity Scores und effektive Stichprobengröße je Gruppe")
+```
+
+## Prüfen, ob die Gewichtung funktioniert
+
+Die Überprüfung von Overlap, Kovariatenbalance und effektiver Stichprobengröße wurde bereits ausführlich in Modul 02.2 (Propensity Score Matching und Weighting) erläutert. Wir verwenden hier dieselbe Propensity-Score-Spezifikation und dieselbe Begrenzung der Gewichte (w_getrimmt).
+
+```{r}
+#| label: iptw-balance
+
+cobalt::bal.tab(
+  teilnahme ~ risiko_score + einladung_ab_70,
+  data = analyse,
+  weights = analyse$w_iptw,
+  method = "weighting", estimand = "ATE",
+  un = TRUE, binary = "std"
+)
+```
+
+## Poisson-Regression: Raten statt Risiken
+
+Da Personen unterschiedlich lange unter Risiko stehen, berücksichtigen wir die Beobachtungszeit als Offset in der IPTW-gewichteten Poisson-Regression. Mit Aufnahmen $E_i$, Tagen $D_i$ und Teilnahme $T_i$ gilt:
+
+$$
+\log E[E_i\mid T_i]=\beta_0+\beta_1 T_i+\log(D_i/365).
+$$
+
+Die Exposition wird damit in Personenjahren gemessen. $IRR=\exp(\hat{\beta}_1)$ vergleicht die Aufnahmeraten. Ein IRR von 0,80 bedeutet eine um 20 % niedrigere Rate, **nicht** 20 % weniger Personen mit mindestens einer Aufnahme. Der Offset beseitigt das konkurrierende Todesrisiko nicht; der robuste Standardfehler berücksichtigt hier auch nicht die Unsicherheit der geschätzten PS.
+
+```{r}
+#| label: programmwirkung
+library(fixest)
+library(knitr)
+
+# Gewichtete Poisson-Regression mit Beobachtungszeit-Offset
+formel_rate <- hf_hospitalisierungen_2025 ~ teilnahme + offset(log(beobachtungstage_2025 / 365))
+
+modell_rate <- fepois(formel_rate, data = analyse, weights = ~w_iptw, 
+                      vcov = "hetero", ssc = ssc(K.adj = FALSE))
+etable(modell_rate, digits = 3)
+
+# Koeffizient und robuster Standardfehler für die PSA
+beta <- coef(modell_rate)[["teilnahme"]]
+se_beta <- se(modell_rate)[["teilnahme"]]
+
+# IRR und 95%-Konfidenzintervall
+rr_emp <- exp(beta)
+rr_ki <- exp(confint(modell_rate, parm = "teilnahme"))
+
+wirkung_tabelle <- data.frame(
+  IRR = rr_emp,
+  KI_unten = rr_ki[1],
+  KI_oben = rr_ki[2]
+)
+
+kable(wirkung_tabelle, digits = 3, caption = "IPTW-gewichtetes IRR der Programmteilnahme")
+```
+
+# Übergangswahrscheinlichkeiten aus den Versichertendaten
+
+## Drei Jahreszustände definieren
+
+Für 2024 gilt eine Person als hospitalisiert, wenn mindestens eine HF-Aufnahme dokumentiert ist. Für 2025 prüfen wir zunächst, ob sie verstorben ist; Tod hat Vorrang. Unter den Überlebenden unterscheiden wir nach mindestens einer HF-Aufnahme.
+
+**Wichtig:** Das ist eine vereinfachte Jahresendklassifikation. Eine Person, die 2025 hospitalisiert wird und anschließend stirbt, zählt für die Übergangsmatrix ausschließlich als Tod. Wir modellieren hier keine vollständige Ereignisgeschichte und „Hospitalisierung“ bedeutet nicht, dass die Person zwölf Monate im Krankenhaus liegt.
+
+```{r}
+#| label: zustaende-aus-daten
+
+# Wir unterscheiden drei Zustände: keine HF-Hospitalisierung (Stabil), mindestens eine HF-Hospitalisierung und Tod. 
+# Mit mutate() erstellen wir zwei neue Variablen im Dataframe analyse:
+# - zustand_2024: Wer 2024 mindestens eine HF-Hospitalisierung hatte, wird als „Hospitalisierung“ klassifiziert, alle anderen als „Stabil“.
+# - zustand_2025: Mit case_when() erfolgt eine hierarchische Zuordnung: Zuerst wird geprüft, ob die Person verstorben ist. Falls nicht, ob sie hospitalisiert wurde. Andernfalls gilt sie als „Stabil“.
+
+zustaende <- c("Stabil", "Hospitalisierung", "Tod")
+
+analyse <- analyse |>
+  mutate(
+    zustand_2024 = if_else(hf_hosp_2024 > 0, "Hospitalisierung", "Stabil"), 
+    zustand_2025 = case_when(tod_2025 == 1 ~ "Tod",
+      hf_hospitalisierungen_2025 > 0 ~ "Hospitalisierung", TRUE ~ "Stabil"))
+
+# Wir behalten nur die 1.148 Nichtteilnehmenden, um die Zustandsübergänge unter Regelversorgung zu untersuchen.
+# stopifnot() stellt sicher, dass der Datensatz nicht leer ist. Andernfalls stoppt das Skript.
+kontrollen <- analyse |> filter(teilnahme == 0)
+stopifnot(nrow(kontrollen) > 0)
+
+# Hier entsteht eine Kreuztabelle der Zustände von 2024 und 2025, die danach ausgegeben wird.
+rohe_uebergaenge <- table(
+  factor(kontrollen$zustand_2024, levels = zustaende[1:2]),
+  factor(kontrollen$zustand_2025, levels = zustaende))
+
+knitr::kable(rohe_uebergaenge, caption = "Beobachtete Übergänge in der Kontrollgruppe: Personenzahlen")
+
+```
+
+## Rohe und gewichtete Übergangsmatrix
+
+Eine Matrixzeile beschreibt, wohin Personen eines bestimmten Ausgangszustands im nächsten Jahr gelangen. Beispiel: Von 100 stabilen Personen bleiben 80 stabil, 15 werden hospitalisiert und 5 sterben. Die entsprechende Zeile lautet $(0{,}80,0{,}15,0{,}05)$ und muss sich zu 1 addieren.
+
+Da die Kontrollpersonen möglicherweise von der gesamten Ausgangspopulation abweichen, berechnen wir zusätzlich IPTW-standardisierte Übergänge. Anstelle von Personenzahlen summieren wir Gewichte. Für Ausgangszustand $r$ und Folgezustand $s$:
+
+$$
+\widehat{p}_{rs} =
+\frac{\sum_{i:T_i=0}w_i\,\mathbf{1}(Z_{i,2024}=r,Z_{i,2025}=s)}
+{\sum_{i:T_i=0}w_i\,\mathbf{1}(Z_{i,2024}=r)}.
+$$
+
+Mit anderen Worten: Im Zähler stehen die gewichteten Personen mit dem jeweiligen Zustandswechsel; im Nenner alle gewichteten Personen desselben Ausgangszustands. Ohne IPTW ist jedes Gewicht gleich 1. Wir verwenden die gewichtete Matrix im Hauptmodell, die rohe Matrix als Sensitivitätsszenario. Marginale Kovariatenbalance garantiert jedoch keine Balance innerhalb jedes Gesundheitszustands.
+
+```{r}
+#| label: matrix-empirisch
+
+# Eine Funktion für rohe und gewichtete Übergänge.
+
+# Zeilen: Ausgangszustand 2024; Spalten: Folgezustand 2025.
+uebergangs_matrix <- function(df, gewichtsspalte = NULL) {
+  # 1. Leere 3-mal-3-Matrix: jede Zeile wird separat gefüllt.
+  P <- matrix(0, 3, 3, dimnames = list(von = zustaende, nach = zustaende))
+  for (r in zustaende[1:2]) {
+    # 2. Personen mit demselben Ausgangszustand auswählen.
+    teil <- df[df$zustand_2024 == r, , drop = FALSE]
+    if (!nrow(teil)) stop("Keine Kontrollpersonen im Ausgangszustand: ", r)
+    # 3. Ohne Gewichtung zählt jede Person einmal; sonst zählt ihr IPTW-Gewicht.
+    w <- if (is.null(gewichtsspalte)) rep(1, nrow(teil)) else teil[[gewichtsspalte]]
+    for (s in zustaende) {
+      # 4. Gewichtete Personen im Folgezustand / Summe aller Gewichte der Zeile.
+      P[r, s] <- sum(w[teil$zustand_2025 == s]) / sum(w)
+    }
+  }
+  # 5. Tod ist absorbierend. Jede Zeile muss sich zu 1 summieren.
+  P["Tod", ] <- c(0, 0, 1)
+  stopifnot(all(is.finite(P)), all(P >= 0),
+            all(abs(rowSums(P) - 1) < 1e-8))
+  P
+}
+
+P_kontrolle_roh <- uebergangs_matrix(kontrollen) # Beobachtete Übergangswahrscheinlichkeiten der 1.148 Kontrollpersonen, ohne Gewichtung (Da kein zweites Argument angegeben ist, bleibt gewichtsspalte = NULL, d.h. die Funktion weist deshalb jeder Person das Gewicht 1 zu.)
+
+P_kontrolle_emp <- uebergangs_matrix(kontrollen, "w_iptw") # IPTW-gewichtete Übergangswahrscheinlichkeiten (aus Spalte w_iptw wird übergeben), mit denen wir uns der Ausgangspopulation annähern wollen
+
+knitr::kable(P_kontrolle_roh, digits = 3,
+  caption = "Nicht gewichtete empirische Übergangsmatrix (nur Kontrollen)")
+
+knitr::kable(P_kontrolle_emp, digits = 3,
+  caption = "Hauptmodell: IPTW-gewichtete empirische Übergangsmatrix")
+
+
+# Transparenz über Todesfälle nach zusätzlich dokumentierter HF-Aufnahme:
+knitr::kable(analyse |> group_by(teilnahme) |>
+    summarise(tod_und_hf_2025 = sum(tod_2025 == 1 & hf_hospitalisierungen_2025 > 0), .groups = "drop"),
+  caption = "Tod UND HF-Aufnahme im selben Jahr: bei Jahresendzustand nur Tod gezählt"
+)
+
+```
+
+## Effektive Fallzahl je Zustandszeile
+
+Die ungleichen Gewichte verändern die Präzision der Schätzungen. Wir berechnen deshalb für jede lebende Ausgangsgruppe eine ESS. Sie wird als Näherung für die Unsicherheit der Übergangsmatrix in der PSA verwendet, nicht als echte Anzahl unabhängiger Beobachtungen.
+
+```{r}
+#| label: uebergangs-ess
+
+uebergangs_ess <- kontrollen |> group_by(zustand_2024) |>
+  summarise(n_roh = n(), ESS_gewichtet = ess(w_iptw), .groups = "drop")
+
+knitr::kable(uebergangs_ess, digits = 2)
+```
+
+# Kosten und gesundheitsbezogene Nutzwerte
+
+## Jahreskosten je Zustand
+Die Kostenparameter werden anhand der **überlebenden Kontrollpersonen** im Jahr 2025 geschätzt, getrennt nach Versicherten mit und ohne HF-Aufnahme. Wir verwenden gewichtete mittlere GKV-Gesamtkosten. Die Programmkosten rechnen wir gesondert hinzu. Da Verstorbene ausgeschlossen sind, können die Werte durch Survivor-Selektion verzerrt sein; Sterbe- und End-of-Life-Kosten werden im Modell nicht separat erfasst. Der Zustand Tod erhält für die Zukunft Kosten 0.
+
+```{r}
+#| label: empirische-kosten
+
+# Nur überlebende Kontrollpersonen: keine Doppelzählung der Programmgebühr.
+kostenbasis <- kontrollen |>
+  filter(tod_2025 == 0) |>
+  mutate(kosten_zustand = if_else(hf_hospitalisierungen_2025 > 0,
+                                  "Hospitalisierung", "Stabil"))
+
+kosten_gruppen <- kostenbasis |> group_by(kosten_zustand) |>
+  summarise(n = n(), 
+            gkv_kosten_2025_mean = mean(gkv_kosten_2025),
+            gkv_kosten_2025_iptw = weighted.mean(gkv_kosten_2025, w_iptw),
+            gkv_kosten_2025_median = median(gkv_kosten_2025), 
+            .groups = "drop")
+
+knitr::kable(kosten_gruppen, digits = 2)
+if (!all(zustaende[1:2] %in% kosten_gruppen$kosten_zustand)) {
+  stop("Zu wenige Kostendaten: nicht beide Lebendzustände vorhanden.")
+}
+
+# Die drei Kostenwerte werden in genau derselben Zustandsreihenfolge wie P gespeichert.
+kosten_zustand <- c(
+  Stabil = kosten_gruppen$gkv_kosten_2025_iptw[kosten_gruppen$kosten_zustand == "Stabil"],
+  Hospitalisierung = kosten_gruppen$gkv_kosten_2025_iptw[kosten_gruppen$kosten_zustand == "Hospitalisierung"],
+  Tod = 0
+)
+stopifnot(all(is.finite(kosten_zustand)), all(kosten_zustand >= 0))
+```
+
+## Programmgebühr
+
+Wir rechnen die beobachtete Programmgebühr proportional zu den Beobachtungstagen auf ein volles Jahr hoch, damit sie zu den Jahreszyklen des Markov-Modells passt. Das ist eine Annahme über zukünftige Abrechnungen, keine beobachtete zehnjährige Vertragsgebühr.
+
+```{r}
+#| label: programmgebuehr
+
+# Die pro Person beobachtete Gebühr wird auf 365 Tage hochgerechnet.
+auswahl_prog <- analyse |> filter(teilnahme == 1) |>
+  mutate(gebuehr_jahr = 365 * programmkosten_2025 / beobachtungstage_2025)
+
+gebuehr_emp <- weighted.mean(auswahl_prog$gebuehr_jahr, auswahl_prog$w_iptw)
+
+knitr::kable(data.frame(
+  messgroesse = c("Mittlere Programmkosten pro lebendem Jahr", "Teilnehmende"),
+  wert = c(gebuehr_emp, nrow(auswahl_prog))), digits = 2)
+```
+
+## Gesundheitsnutzwerte (Utilities)
+
+Ein QALY kombiniert Lebenszeit und Lebensqualität. Ein Jahr mit einem Nutzwert von 0,68 entspricht 0,68 QALYs. Die synthetischen CSVs enthalten keine EQ-5D-Daten. Eine systematische Übersicht zu Herzinsuffizienz berichtet Mittelwerte in Bereichen von ca. 0,64–0,72 für chronische HF und 0,54–0,63 für stationäre HF-Behandlung. Wir wählen 0,68 bzw. 0,58 als **literatur-informierte Modellannahmen**, nicht als direkt übertragbare Schätzer.
+
+| Zustand | Utility | Bedeutung |
+|---|---:|---|
+| Stabil | 0,68 | Jahr ohne HF-Aufnahme |
+| Hospitalisierung | 0,58 | Jahr mit mindestens einer HF-Aufnahme |
+| Tod | 0 | Kein weiterer Gesundheitsnutzen |
+
+Die Übertragung eines im Krankenhaus gemessenen Nutzwerts auf ein ganzes Jahr mit HF-Aufnahme ist besonders kritisch. In der Sensitivitätsanalyse prüfen wir deshalb eine geringere Utility-Einbuße. Quelle: [Health State Utilities of Patients with Heart Failure (2021)](https://doi.org/10.1007/s40273-020-00984-6).
+
+```{r}
+#| label: nutzwerte-literatur
+nutzwerte <- c(Stabil = .68, Hospitalisierung = .58, Tod = 0)
+```
+
+## Welche Parameter stammen tatsächlich aus den Daten?
+
+Die folgende Übersicht unterscheidet aus den synthetischen Daten geschätzte Parameter, literatur-informierte Werte und nicht beobachtete Langfristannahmen.
+
+```{r}
+#| label: parameterherkunft
+
+parameterherkunft <- data.frame(
+  parameter = c("Übergänge Kontrolle (2 Zeilen)",
+    "Hospitalisierungs-Effekt IRR", "Kosten Stabil/Jahr", "Kosten Hospitalisierung/Jahr",
+    "Programmgebühr/Jahr", "Utility Stabil", "Utility Hospitalisierung",
+    "Mortalitätseffekt der Intervention", "Zehnjahres-Extrapolation", "Diskontierung"),
+  basis = c("IPTW-gewichtete 2024→2025-Übergänge aus Kontrollen",
+    "2025: IPTW-Poisson mit Exposure-Offset", "2025: IPTW-Mittelwert überlebender Kontrollen",
+    "2025: IPTW-Mittelwert überlebender Kontrollen", "2025: simulierte Abrechnungsgebühren der Teilnehmenden",
+    "Literatur-INFORMIERT: SLR, innerhalb Bereich 0,64–0,72",
+    "Literatur-INFORMIERT: SLR, innerhalb Bereich 0,54–0,63",
+    "Annahme: keine direkte Änderung der Sterbehazard",
+    "Annahme: konstante jährliche Übergänge und Behandlungseffekt", "Annahme: 3 % pro Jahr"),
+  einordnung = c(rep("Aus Daten geschätzt", 5), rep("Literatur + Annahme", 2),
+                 rep("Nicht beobachtete Modellannahme", 3))
+)
+
+knitr::kable(parameterherkunft, caption = "Vollständige Herkunft aller Modellparameter")
+```
+
+# Vom geschätzten IRR zur Programm-Übergangsmatrix
+
+Dieser Schritt ist der wichtigste Unterschied gegenüber dem theoretischen Markov-Modell. Ein IRR für wiederholte Aufnahmen ist **keine jährliche Übergangswahrscheinlichkeit und keine ursachenspezifische Hazard Ratio**. Wir verwenden deshalb eine explizite, vereinfachte Modellbrücke, die Hospitalisierung und Tod wie konkurrierende Ereignisse behandelt. Die beobachteten Jahresendzustände sind keine direkt beobachteten Ereignishazards; die Transformation dient nur der Szenariorechnung.
+
+## Rechenbeispiel: vier Schritte
+
+**A. Ausgangswahrscheinlichkeiten:** Nehmen wir eine stabile Personengruppe mit $p_H=0{,}15$, $p_D=0{,}05$ und $p_S=0{,}80$ an. Die Gesamtwahrscheinlichkeit für Hospitalisierung oder Tod beträgt $p_A=0{,}20$.
+
+**B. Umrechnung in Modellhazards:** Unter der vereinfachten Annahme konstanter konkurrierender Hazards gilt
+
+$$
+\lambda_A=-\log(1-p_H-p_D),\qquad
+\lambda_H=\lambda_A\frac{p_H}{p_H+p_D},\qquad
+\lambda_D=\lambda_A\frac{p_D}{p_H+p_D}.
+$$
+
+Im Beispiel erhalten wir $\lambda_A=0{,}2231$, $\lambda_H=0{,}1674$ und $\lambda_D=0{,}0558$ pro Jahr. Wir verteilen also die Gesamthazard entsprechend den relativen Anteilen der beiden Ereignisse.
+
+**C. Programmwirkung anwenden:** Für ein illustratives IRR von 0,78 multiplizieren wir die Hospitalisierungshazard mit 0,78: $0{,}1674 \times 0{,}78\approx0{,}1305$. Die Sterbehazard bleibt unverändert. Neues $\Lambda'=0{,}1305+0{,}0558$.
+
+**D. Zurück zu Wahrscheinlichkeiten:**
+
+$$
+p'_S=e^{-\Lambda'},\qquad
+p'_H=(1-e^{-\Lambda'})\frac{\lambda'_H}{\Lambda'},\qquad
+p'_D=(1-e^{-\Lambda'})\frac{\lambda'_D}{\Lambda'}.
+$$
+
+| Folgezustand | Ohne Programm | Mit Programm (Modellbeispiel) |
+|---|---:|---:|
+| Stabil | 80,00 % | 83,00 % |
+| Hospitalisierung | 15,00 % | 11,91 % |
+| Tod | 5,00 % | 5,09 % |
+
+**Warum steigt die modellierte Todeswahrscheinlichkeit leicht, obwohl die Sterbehazard gleich bleibt?** Durch die geringere Hazard für das konkurrierende Ereignis Hospitalisierung verbleibt im Modell mehr Wahrscheinlichkeit für Tod. Das ist ein mathematisches Ergebnis der gewählten Brückenannahme, kein Nachweis einer schädlichen Mortalitätswirkung. Besonders bei Jahresendzuständen und bei Wiederaufnahme im Ausgangszustand Hospitalisierung muss die Modellstruktur kritisch geprüft werden.
+
+Die Funktion `programmmatrix()` führt diese vier Rechenschritte für beide lebenden Ausgangszustände aus. Der empirisch geschätzte IRR wird anstelle des illustrativen 0,78 eingesetzt. Er gilt im Modell über den gesamten Zeithorizont; die Daten können dies nicht belegen.
+
+```{r}
+#| label: uebergang-programm
+
+programmmatrix <- function(P, rr, mortalitaets_hr = 1) {
+  stopifnot(is.matrix(P), all(dim(P) == c(3, 3)),
+            rr > 0, mortalitaets_hr > 0)
+  # Kopie der Ausgangsmatrix; die beiden Lebendzeilen werden neu berechnet.
+  neu <- P
+  for (r in 1:2) {
+    # A. Jährliche Folgezustandswahrscheinlichkeiten aus der Ausgangszeile lesen.
+    pH <- P[r, "Hospitalisierung"]
+    pD <- P[r, "Tod"]
+    pA <- pH + pD
+    # Sonderfall: ohne Hospitalisierung oder Tod gehen 100 % in Stabil über.
+    if (pA < 1e-12) {
+      neu[r, ] <- c(1, 0, 0)
+      next
+    }
+    if (pA >= 1) stop("Ausgangsmatrix hat p_H + p_D >= 1: Hazardtransformation unmöglich.")
+    # B. Die Gesamtwahrscheinlichkeit in eine Modellhazard umrechnen.
+    # log1p(-pA) berechnet log(1-pA) numerisch stabil.
+    lges <- -log1p(-pA)
+    # Anteil der Gesamthazard, der auf Hospitalisierung bzw. Tod entfällt.
+    lH <- lges * pH / pA
+    lD <- lges * pD / pA
+    # C. Modellierte Hospitalisierungshazard mit dem IRR multiplizieren.
+    # Für die Sterbehazard ist der Multiplikator im Hauptmodell 1.
+    lHneu <- lH * rr
+    lDneu <- lD * mortalitaets_hr
+    lneu <- lHneu + lDneu
+    # D. Zurück in Jahreswahrscheinlichkeiten: exp(-lneu) ist die
+    # Restwahrscheinlichkeit; die übrige Masse wird auf H und D verteilt.
+    neu[r, "Stabil"] <- exp(-lneu)
+    neu[r, "Hospitalisierung"] <- (1 - exp(-lneu)) * lHneu / lneu
+    neu[r, "Tod"] <- (1 - exp(-lneu)) * lDneu / lneu
+  }
+  neu["Tod", ] <- c(0, 0, 1)
+  stopifnot(all(neu >= 0), all(abs(rowSums(neu) - 1) < 1e-8))
+  neu
+}
+
+# Bei rr = 1 und Mortalitätsmultiplikator = 1 muss die Matrix unverändert bleiben.
+stopifnot(isTRUE(all.equal(programmmatrix(P_kontrolle_emp, 1),
+                           P_kontrolle_emp, tolerance = 1e-8)))
+P_programm_emp <- programmmatrix(P_kontrolle_emp, rr_emp, mortalitaets_hr = 1)
+
+knitr::kable(P_kontrolle_emp, digits = 3, caption = "Regelversorgung: aus CSV geschätzte Übergänge")
+
+knitr::kable(P_programm_emp, digits = 3, caption = "Programm: empirischer Effekt + Extrapolationsannahme")
+```
+
+# Markov-Kohortensimulation: zehn Jahre
+
+## Mathematische Logik
+
+Wir starten mit der Verteilung der gesamten Ausgangspopulation im Jahr 2024. Ein Kohortenvektor $Z_t$ enthält die Anteile in den drei Zuständen zu Beginn eines Jahres. Durch Multiplikation mit der Übergangsmatrix erhalten wir die Verteilung am Jahresende:
+
+$$
+Z_{t+1}=Z_tP.
+$$
+
+Zur Illustration: Wenn 100 % stabil sind und die Zeile $(0{,}80,0{,}15,0{,}05)$ lautet, sind nach einem Jahr 80 % stabil, 15 % im Hospitalisierungszustand und 5 % verstorben. Im nächsten Jahr starten wir mit genau dieser Verteilung. Die ursprüngliche Kohorte bleibt der Nenner, Tod ist absorbierend.
+
+Die *Half-Cycle Correction* approximiert die mittlere Zustandsbesetzung durch $\bar Z_t=(Z_t+Z_{t+1})/2$. Bei als Jahresklassifikationen definierten Zuständen ist das eine zusätzliche vereinfachte Reward-Annahme, keine tatsächlich beobachtete Aufenthaltsdauer. Mit Jahreskosten $c$, Utilities $u$ und jährlicher Programmgebühr $g$:
+
+$$
+K_t=\sum_j\bar Z_{t,j}c_j+g(\bar Z_{t,S}+\bar Z_{t,H}),\qquad
+Q_t=\sum_j\bar Z_{t,j}u_j.
+$$
+
+Im Beispiel ergibt sich bei einer anfangs vollständig stabilen Kohorte die mittlere Zustandsbesetzung (0,90; 0,075; 0,025). Mit Utilities 0,68; 0,58; 0 entsteht je Ausgangsperson im ersten Zyklus 0,90 × 0,68 + 0,075 × 0,58 = 0,6555 QALYs. Die Kosten folgen demselben Prinzip.
+
+Die Gebühr fällt nur für den durchschnittlich lebenden Anteil an. Für die Regelversorgung ist $g=0$. Kosten und QALYs werden mit $1/(1+0{,}03)^{t-1}$ diskontiert: Im ersten Jahr also Faktor 1, im zweiten 1/1,03, und so weiter.
+
+## Markov-Funktion definieren
+
+Die Argumente sind die Übergangsmatrix `P`, die jährlichen `kosten` und `nutzwerte` je Zustand, die `gebuehr` für lebende Personen, der Ausgangsvektor `z0`, die Anzahl der `jahre` sowie der `diskont`. Die Schleife unten berechnet alle Jahreszyklen auf genau dieselbe Weise.
+
+```{r}
+#| label: markov-funktion
+markov <- function(P, kosten, nutzwerte, gebuehr = 0,
+                   z0 = c(Stabil = 1, Hospitalisierung = 0, Tod = 0),
+                   jahre = 10, diskont = .03) {
+  stopifnot(length(kosten) == 3, length(nutzwerte) == 3,
+            length(z0) == 3, all(z0 >= 0), abs(sum(z0) - 1) < 1e-8,
+            all(P >= 0), all(abs(rowSums(P)-1) < 1e-8))
+  
+  # Schritt 1: Ausgangskohorte. Die Reihenfolge ist Stabil, Hospitalisierung, Tod.
+  zustand <- unname(z0)
+  
+  # Schritt 2: Speicher für Jahr 0 und die folgenden Jahreszyklen.
+  # NA_real_ reserviert numerische Zellen; wir füllen sie später.
+  trace <- matrix(NA_real_, jahre + 1, 3,
+                  dimnames = list(jahr = 0:jahre, zustand = colnames(P)))
+  trace[1, ] <- zustand
+  # Schritt 3: Zähler für diskontierte Gesamtkosten und QALYs beginnen bei 0.
+  sum_kosten <- 0
+  sum_qaly <- 0
+  # Schritt 4: Die Kohorte Jahr für Jahr fortschreiben.
+  for (j in seq_len(jahre)) {
+    # A. Matrixmultiplikation: jeder Ausgangsanteil wird auf Folgezustände
+    # gemäß der entsprechenden Matrixzeile verteilt.
+    naechst <- as.numeric(zustand %*% P)
+    # B. Half-Cycle Correction: mittlere Besetzung am Anfang und Ende.
+    # Näherung dafür, dass Übergänge innerhalb des Jahres stattfinden.
+    anteile <- (zustand + naechst) / 2
+    # C. Anteile mal Zustandskosten; zusätzlich volle Jahresgebühr anteilig
+    # für die durchschnittlich lebende Kohorte. Bei Kontrolle ist die Gebühr 0.
+    kosten_zyklus <- sum(anteile * unname(kosten)) + gebuehr * sum(anteile[1:2])
+    # D. Anteile mal Utility ergeben die qualitätsadjustierten Lebensjahre.
+    qaly_zyklus <- sum(anteile * unname(nutzwerte))
+    # E. Abzinsung: Jahr 1 Faktor 1, Jahr 2 Faktor 1/1,03 usw.
+    faktor <- 1 / (1 + diskont)^(j - 1)
+    # F. Die diskontierten Jahreswerte zur bisherigen Summe addieren.
+    sum_kosten <- sum_kosten + kosten_zyklus * faktor
+    sum_qaly <- sum_qaly + qaly_zyklus * faktor
+    # G. Neue Zustandsbesetzung speichern und als Start des Folgejahrs verwenden.
+    trace[j + 1, ] <- naechst
+    zustand <- naechst
+  }
+  # Schritt 5: Gesamtergebnis und Zustandsverlauf gemeinsam zurückgeben.
+  list(kosten = sum_kosten, qalys = sum_qaly, trace = trace)
+}
+
+# Ausgangspopulation: alle 2.000 synthetischen Versicherten
+z0_emp <- c(
+  Stabil = mean(analyse$hf_hosp_2024 == 0),
+  Hospitalisierung = mean(analyse$hf_hosp_2024 > 0), Tod = 0
+)
+
+knitr::kable(data.frame(zustand = names(z0_emp), anteil = unname(z0_emp)), digits = 3,
+             caption = "NEU: beobachtete Verteilung der Ausgangskohorte 2024")
+```
+
+## Ergebnisse beider Strategien vergleichen
+
+Beide Strategien beginnen mit derselben Ausgangskohorte und unterscheiden sich nur in der Programm-Übergangsmatrix und Programmgebühr. So beziehen sich alle Ergebnisse auf dieselbe **Ausgangsperson**.
+
+Die Differenzen sind $\Delta K=K_{\mathrm{Programm}}-K_{\mathrm{Kontrolle}}$ und $\Delta Q=Q_{\mathrm{Programm}}-Q_{\mathrm{Kontrolle}}$.
+
+- **ICER** = $\Delta K/\Delta Q$: zusätzliche Kosten pro zusätzlichem QALY, sofern Nutzengewinne vorliegen.
+- **Inkrementeller Net Monetary Benefit (NMB)** = $\lambda\Delta Q-\Delta K$: der bewertete zusätzliche Gesundheitsnutzen abzüglich zusätzlicher Kosten.
+
+Wir verwenden 50.000 €/QALY rein illustrativ; dies ist kein deutscher GKV-Grenzwert.
+
+```{r}
+#| label: hauptergebnis
+k_emp <- markov(P_kontrolle_emp, kosten_zustand, nutzwerte,
+                gebuehr = 0, z0 = z0_emp)
+t_emp <- markov(P_programm_emp, kosten_zustand, nutzwerte,
+                gebuehr = gebuehr_emp, z0 = z0_emp)
+
+# Inkrementell heißt: Telemonitoring minus Regelversorgung, pro Ausgangsperson.
+d_k <- t_emp$kosten - k_emp$kosten
+d_q <- t_emp$qalys - k_emp$qalys
+schwelle <- 50000   # Rein illustrativ; KEINE deutsche GKV-Grenze
+icer <- if (abs(d_q) > 1e-10) d_k / d_q else NA_real_
+# NMB bewertet zusätzliche QALYs monetär und zieht zusätzliche Kosten ab.
+nmb <- schwelle * d_q - d_k
+
+knitr::kable(data.frame(
+  strategie = c("Regelversorgung", "Telemonitoring", "Inkrementell"),
+  kosten_eur = c(k_emp$kosten, t_emp$kosten, d_k),
+  qalys = c(k_emp$qalys, t_emp$qalys, d_q)), digits = 3,
+  caption = "Empirisch parametrisierte Markov-Ergebnisse pro Ausgangsperson")
+cat("ICER (Euro je QALY; nur zusammen mit den Vorzeichen interpretieren): ",
+    round(icer, 2), "\n")
+cat("Inkrementeller NMB bei illustrativen 50.000 Euro/QALY: ", round(nmb, 2), "Euro\n")
+```
+
+**Interpretation:** Im Hauptmodell beträgt die inkrementelle Kostendifferenz `r sprintf("%.2f", d_k)` Euro und die QALY-Differenz `r sprintf("%.3f", d_q)` pro Ausgangsperson. Bei der angenommenen Zahlungsbereitschaft ergibt sich ein inkrementeller NMB von `r sprintf("%.2f", nmb)` Euro. Lies zuerst die Vorzeichen:
+
+| Kosten | QALYs | Interpretation |
+|---|---|---|
+| $\Delta K<0$ | $\Delta Q>0$ | Programm dominiert: günstiger und gesundheitswirksamer |
+| $\Delta K>0$ | $\Delta Q<0$ | Programm ist dominiert |
+| $\Delta K>0$ | $\Delta Q>0$ | ICER zeigt Mehrkosten je gewonnenem QALY |
+| $\Delta K<0$ | $\Delta Q<0$ | ICER beschreibt Einsparung je verlorenem QALY; kein gewöhnlicher Nutzengewinn |
+
+Ein positiver NMB bedeutet bei beiden möglichen Trade-offs eine günstige Bewertung unter der vorgegebenen Zahlungsbereitschaft; ein negativer NMB bedeutet das Gegenteil. Im Fall von Kosteneinsparungen bei QALY-Verlusten ist ein positiver ICER allein besonders irreführend. Vergleiche stets den NMB und die einzelnen Kosten- und QALY-Differenzen.
+
+**Fazit** Das Modell zeigt einen klassischen Zielkonflikt zwischen Kostenersparnis und Gesundheitsnutzen. Über zehn Jahre ergeben sich pro Ausgangsperson (diskontiert):
+- 352,82 € geringere Kosten durch Telemonitoring.
+- 0,031 weniger QALYs, also etwa elf qualitätsadjustierte Lebenstage weniger.
+Die Einsparung pro verlorenem QALY beträgt damit ungefähr 11.400 €.
+
+Bei deiner hypothetischen Zahlungsbereitschaft von 50.000 € pro QALY ergibt sich aus den gerundeten Tabellenwerten:
+
+NMB = 50.000 × (−0,031) − (−352,82) ≈ −1.197 €
+
+Der monetär bewertete Gesundheitsverlust übersteigt also die Kosteneinsparung. Unter diesen Modellannahmen wäre Telemonitoring nicht kosteneffektiv.
+
+Wichtig für die Interpretation: Der QALY-Verlust ist ein erklärungsbedürftiges Modellergebnis. Er könnte aus der vereinfachten Transformation der Übergangswahrscheinlichkeiten und den veränderten modellierten Todeswahrscheinlichkeiten entstehen. Er ist keinesfalls ein Nachweis, dass Telemonitoring die Gesundheit tatsächlich verschlechtert. Genau deshalb sind die anschließenden Sensitivitätsanalysen so wichtig.
+
+## Zustandsverläufe verstehen
+
+Die Grafik zeigt, wie sich die Ausgangskohorte über zehn Jahre auf die drei Zustände verteilt. Besonders wenn ein niedrigeres Hospitalisierungsrisiko im Modell mit niedrigeren QALYs einhergeht, ist der Verlauf des Todeszustands entscheidend für die Interpretation. Dies ist eine Prüfung der Modelllogik, kein empirischer Nachweis eines Schadens.
+
+```{r}
+#| label: zustandsverlaeufe
+#| 
+trace_lang <- dplyr::bind_rows(
+  as.data.frame(k_emp$trace) |> mutate(jahr = 0:10, strategie = "Regelversorgung"),
+  as.data.frame(t_emp$trace) |> mutate(jahr = 0:10, strategie = "Telemonitoring")
+) |> tidyr::pivot_longer(cols = all_of(zustaende),
+                          names_to = "zustand", values_to = "anteil")
+
+ggplot(trace_lang, aes(jahr, anteil, color = strategie)) +
+  geom_line(linewidth = 1) + geom_point(size = 1.5) +
+  facet_wrap(~zustand, scales = "free_y") +
+  scale_y_continuous(labels = function(x) paste0(round(100*x), "%")) +
+  labs(title = "Simulierte Zustandsentwicklung", x = "Jahre",
+       y = "Anteil der ursprünglichen Kohorte", color = "Strategie") +
+  theme_minimal()
+```
+Die Grafik erklärt sehr gut, warum das empirisch parametrisierte Markov-Modell trotz weniger Hospitalisierungen zu einem QALY-Verlust kommt.
+- Hospitalisierung: Unter Telemonitoring befindet sich ein kleinerer Anteil der Ausgangskohorte im Jahreszustand mit HF-Hospitalisierung. Nach zehn Jahren sind es rund 23 % statt 28 %.
+- Stabil: Unter Telemonitoring verbleibt ein größerer Anteil im stabilen Zustand (ca. 21 % statt 18 % nach zehn Jahren).
+- Tod: Gleichzeitig ist die modellierte kumulative Sterblichkeit unter Telemonitoring etwas höher (ca. 56 % statt 54 %).
+Entscheidend: Die höhere modellierte Sterblichkeit kann den Vorteil der geringeren Hospitalisierungshäufigkeit aufwiegen. Verstorbene erhalten in den folgenden Zyklen keine QALYs mehr. Das erklärt den zuvor beobachteten QALY-Verlust von 0,031.
+
+Die erhöhte Sterblichkeit ergibt sich hier aus der gewählten Hazard-Transformation und der langfristigen Fortschreibung der Übergangsmatrix, nicht aus einem empirisch nachgewiesenen negativen Mortalitätseffekt des Telemonitorings. Genau diese Modellannahme solltest du kritisch diskutieren.
+
+Beachte auch: Die Prozentwerte beziehen sich stets auf die ursprüngliche Kohorte. Ein Rückgang des Hospitalisierungszustands bedeutet daher nicht automatisch, dass sich alle betreffenden Personen erholt haben; ein Teil ist verstorben.
+
+## Hochrechnung auf eine Kohorte
+
+Die bisherigen Werte beziehen sich auf eine Person. Für eine illustrative Kohorte multiplizieren wir die inkrementellen Ergebnisse mit der Personenzahl, beispielsweise 852 oder 2.000. Beide Strategien müssen für dieselbe Kohortengröße verglichen werden. Diese Hochrechnung ist eine vereinfachte diskontierte Kostendifferenz, keine vollständige Budget-Impact-Analyse mit realer Einschreibedynamik.
+
+```{r}
+#| label: budget
+
+budget <- data.frame(
+  szenario = c("Bisherige Teilnehmendenzahl", "Alle Versicherte"),
+  personen = c(sum(analyse$teilnahme == 1), nrow(analyse))) |> mutate(
+    mehrkosten_zehn_jahre = personen * d_k,
+    zusaetzliche_qalys_zehn_jahre = personen * d_q,
+    net_monetary_benefit = personen * nmb
+)
+
+knitr::kable(budget, digits = 2,
+             caption = "Budget- und QALY-Hochrechnung (kein kausaler Individualeffekt)")
+```
+
+Interpretation: Bei einer Ausweitung auf alle 2.000 Versicherten würde Telemonitoring unter den Modellannahmen rund 706.000 € einsparen. Gleichzeitig ergäbe sich ein Verlust von rund 62 QALYs. Bei einer hypothetischen Zahlungsbereitschaft von 50.000 € pro QALY übersteigt der monetär bewertete Gesundheitsverlust die Kosteneinsparung. Der inkrementelle NMB beträgt daher rund −2,38 Mio. €.
+
+Dieser negative NMB ist kein finanzieller Verlust für die Krankenkasse, sondern eine gesundheitsökonomische Bewertungsgröße. Beide Szenarien vergleichen jeweils dieselbe Anzahl von Versicherten unter Regelversorgung und Telemonitoring. Es handelt sich um diskontierte Modellhochrechnungen, nicht um tatsächlich beobachtete Einsparungen oder Gesundheitsverluste.
+
+# Deterministische Sensitivitätsanalyse
+
+**Was passiert, wenn unsere Annahmen falsch sind?** Wir ändern gezielt einzelne Eingaben, halten die übrigen konstant und berechnen für jedes Szenario Kosten, QALYs und NMB erneut. Neben dem IRR und der Gebühr sind die Mortalitätsannahmen, die Jahres-Utilities, der Zeithorizont und die Gewichtung der Kontrollmatrix entscheidend.
+
+Die Szenarien sind alternative Modellannahmen, nicht separat nachgewiesene Programmeffekte.
+
+```{r}
+#| label: einweg-sensitivitaet
+# Standardargumente entsprechen dem Hauptmodell. Ein Szenario ändert gezielt
+# nur die angegebenen Parameter und lässt die übrigen unverändert.
+berechne_szenario <- function(rr = rr_emp, gebuehr = gebuehr_emp,
+                              mortalitaets_hr = 1, nutzen = nutzwerte,
+                              jahre = 10, P0 = P_kontrolle_emp,
+                              kosten = kosten_zustand) {
+  a <- markov(P0, kosten, nutzen, z0 = z0_emp, jahre = jahre)
+  b <- markov(programmmatrix(P0, rr, mortalitaets_hr), kosten, nutzen,
+              gebuehr = gebuehr, z0 = z0_emp, jahre = jahre)
+  dKosten <- b$kosten - a$kosten
+  dQaly <- b$qalys - a$qalys
+  c(delta_kosten = dKosten, delta_qalys = dQaly,
+    nmb_50000 = 50000*dQaly - dKosten)
+}
+
+szenarien <- list(
+  "Hauptmodell" = berechne_szenario(),
+  "Kein Langfristeffekt (RR=1)" = berechne_szenario(rr = 1),
+  "Stärkerer Effekt (RR=0,6)" = berechne_szenario(rr = .6),
+  "Schwächerer Effekt (RR=0,9)" = berechne_szenario(rr = .9),
+  "Gebühr +25%" = berechne_szenario(gebuehr = gebuehr_emp * 1.25),
+  "Gebühr -25%" = berechne_szenario(gebuehr = gebuehr_emp * .75),
+  "Sterbehazard +15%" = berechne_szenario(mortalitaets_hr = 1.15),
+  "Sterbehazard -15%" = berechne_szenario(mortalitaets_hr = .85),
+  "Hospitalisierungs-Utility 0,63" = berechne_szenario(
+    nutzen = c(Stabil = .68, Hospitalisierung = .63, Tod = 0)),
+  "Nur 5 Jahre" = berechne_szenario(jahre = 5),
+  "15 Jahre" = berechne_szenario(jahre = 15),
+  "Kontrollmatrix ungewichtet" = berechne_szenario(P0 = P_kontrolle_roh)
+)
+
+tabelle_szenarien <- data.frame(
+  szenario = names(szenarien), do.call(rbind, szenarien), row.names = NULL
+)
+knitr::kable(tabelle_szenarien, digits = 3,
+             caption = "Einweg- und Strukturszenarien: NMB bei 50.000 Euro/QALY")
+```
+
+**Wie liest man die Tabelle?** Vergleiche jede Zeile mit dem Hauptmodell. Identifiziere, bei welchen Änderungen der NMB sein Vorzeichen wechselt, und unterscheide dabei Kostenersparnisse von Gesundheitsgewinnen. Falls eine stärkere Verringerung der modellierten Hospitalisierungshazard den QALY-Verlust erhöht, prüfe besonders die Sterbewahrscheinlichkeiten und Zustandsverläufe. Ein positiver NMB kann auch dann entstehen, wenn starke Kosteneinsparungen einen modellierten QALY-Verlust aufwiegen. Die Szenarien ersetzen keine Prüfung eines alternativen, auf individuellen Ereigniszeiten beruhenden Übergangsmodells.
+
+**Fazit der deterministischen Sensitivitätsanalyse**: Die negative Kosteneffektivitätsbewertung des Hauptmodells (NMB = −1.188 € pro Person) ist nicht robust. Drei Modellparameter sind besonders einflussreich:
+- Programmwirkung: Bei einem stärkeren angenommenen Effekt (RR = 0,60) steigt der NMB auf +5.551 €. Allerdings entsteht weiterhin ein QALY-Verlust, der durch hohe Kosteneinsparungen aufgewogen wird. Ohne Programmeffekt entstehen ausschließlich zusätzliche Programmkosten.
+- Programmgebühr: Eine um 25 % geringere Gebühr führt bereits zu einem positiven NMB (+489 €), ohne den Gesundheitsnutzen zu verändern.
+- Mortalität: Bei einer um 15 % niedrigeren angenommenen Sterbehazard ergibt sich erstmals ein deutlicher QALY-Gewinn (+0,170) und ein positiver NMB (+5.091 €). Eine höhere Sterbehazard verschlechtert die Bewertung erheblich.
+Die Verwendung der ungewichteten Kontrollmatrix verändert das Ergebnis dagegen vergleichsweise wenig. Auch unter den alternativen Zeithorizonten bleibt der NMB negativ.
+
+**Übergeordnete Schlussfolgerung**: Die Wirtschaftlichkeit des Telemonitorings hängt wesentlich von der angenommenen langfristigen Programmwirkung, den Programmgebühren und insbesondere der Modellierung der Sterblichkeit ab. Die Szenarien zeigen, unter welchen Bedingungen sich die Bewertung verändert. Sie erlauben jedoch keine Aussage darüber, welche Annahmen in der realen Versorgung zutreffen oder wie wahrscheinlich ein kosteneffektives Ergebnis ist. Letzteres wird anschließend mithilfe der probabilistischen Sensitivitätsanalyse untersucht.
+
+
+# Probabilistische Sensitivitätsanalyse (PSA)
+
+Die Szenarioanalyse ändert Parameter einzeln. Eine PSA variiert dagegen mehrere unsichere Parameter gemeinsam, hier in 1.000 Simulationsdurchläufen. Jede Ziehung erzeugt zwei Vergleichsrechnungen: dieselben gezogenen Grundparameter für beide Strategien, aber unterschiedliche Programmwirkung und Gebühr.
+
+## Warum diese Verteilungen?
+
+| Parameter | Verteilung / Verfahren | Warum? |
+|---|---|---|
+| Kontrollübergänge | Dirichlet | Wahrscheinlichkeiten einer Zeile liegen zwischen 0 und 1 und müssen zu 1 summieren. |
+| Programmeffekt | Normal auf Log-IRR-Skala, exponentiert | IRR ist positiv; Mittelwert und SE stammen aus dem Poisson-Modell. Extreme Werte werden begrenzt. |
+| Zustandskosten | Gewichteter Bootstrap | Nutzt die beobachtete, möglicherweise schiefe Kostenverteilung, ohne eine Normalverteilung zu unterstellen. |
+| Programmgebühr | Gamma | Positive Werte; Mittelwert aus den Daten, Variationskoeffizient von 10 % angenommen. |
+| Utilities | Beta | Werte zwischen 0 und 1; Mittelwerte und angenommene Streuungen werden vorgegeben. |
+
+Für die Dirichlet-Ziehungen multiplizieren wir die gewichteten Übergangsanteile mit der approximativen ESS und addieren 0,5 je Zelle. Dies ist eine empirisch informierte Näherung, **keine exakte Posteriorverteilung**. Für die Utilities werden Standardabweichungen vorgegeben; die Utility der Hospitalisierung wird nicht höher als die des stabilen Zustands zugelassen.
+
+## Hilfsfunktionen
+
+Statt die Verteilungen in jedem Schleifendurchlauf neu zu programmieren, definieren wir drei kleine Funktionen. Die erste zieht eine Wahrscheinlichkeitszeile, die zweite einen Nutzwert, die dritte mittlere Kosten aus einem gewichteten Bootstrap.
+
+```{r}
+#| label: psa-hilfsfunktionen
+# Dirichlet: positive Gamma-Ziehungen durch ihre Summe teilen.
+# So addieren sich die gezogenen Übergangswahrscheinlichkeiten immer zu 1.
+rdirichlet_eins <- function(alpha) {
+  z <- rgamma(length(alpha), shape = alpha, rate = 1)
+  z / sum(z)
+}
+
+# Beta: aus gewünschtem Mittelwert und Standardabweichung
+# die beiden Formparameter berechnen; Ziehungen liegen zwischen 0 und 1.
+rbeta_mu_sd <- function(mu, sd) {
+  stopifnot(mu > 0, mu < 1, sd > 0, sd^2 < mu*(1-mu))
+  konz <- mu*(1-mu)/(sd^2) - 1
+  rbeta(1, mu*konz, (1-mu)*konz)
+}
+
+# Daten für Kosten-Bootstrap (innerhalb der Strata; gewichtete Auswahl)
+kostengruppe_stabil <- kostenbasis |> filter(kosten_zustand == "Stabil")
+kostengruppe_hosp <- kostenbasis |> filter(kosten_zustand == "Hospitalisierung")
+
+# Bootstrap: Personen mit Zurücklegen proportional zu ihren Gewichten ziehen
+# und die mittleren Kosten der neu gezogenen Stichprobe berechnen.
+boot_kosten <- function(df) {
+  idx <- sample.int(nrow(df), size = nrow(df), replace = TRUE,
+                    prob = df$w_iptw)
+  mean(df$gkv_kosten_2025[idx])
+}
+
+uebergaenge_psa <- function() {
+  P <- P_kontrolle_emp
+  for (r in zustaende[1:2]) {
+    sub <- kontrollen |> filter(zustand_2024 == r)
+    w <- sub$w_iptw
+    # ESS statt roher Fallzahl: grobe Annäherung an die Präzision der gewichteten Zeile.
+    effective_n <- ess(w)
+    # Geschätzte gewichtete Anteile * ESS + transparentes Pseudocount.
+    alpha <- as.numeric(P_kontrolle_emp[r, ]) * effective_n + .5
+    P[r, ] <- rdirichlet_eins(alpha)
+  }
+  P["Tod", ] <- c(0, 0, 1)
+  P
+}
+```
+
+## 1.000 gemeinsame Parametersätze simulieren
+
+In jedem Durchlauf werden Kontrollmatrix, IRR, Kosten, Gebühr und Utilities neu gezogen. Die beiden Markov-Rechnungen liefern daraus eine inkrementelle Kosten- und QALY-Differenz. Aus diesen Differenzen berechnen wir den NMB bei der illustrativen Zahlungsbereitschaft.
+
+```{r}
+#| label: psa-durchlauf
+set.seed(20261019)
+n_sim <- 1000
+
+# Ein Durchlauf erzeugt einen gemeinsamen Parametersatz für beide Strategien.
+ziehe_psa <- function() {
+  P <- uebergaenge_psa()
+  # Lognormal verteiltes RR aus normalverteilter Log-Ratenwirkung;
+  # Schutz vor numerisch extremen Extrapolationswerten.
+  rr <- exp(rnorm(1, mean = beta, sd = se_beta))
+  rr <- pmin(pmax(rr, .35), 1.5)
+
+  kosten_draw <- c(Stabil = boot_kosten(kostengruppe_stabil),
+                   Hospitalisierung = boot_kosten(kostengruppe_hosp), Tod = 0)
+  # Beta-Utility: Wertbereiche 0..1; Streuungen sind Annahmen!
+  u_stabil <- rbeta_mu_sd(.68, .04)
+  u_hosp <- rbeta_mu_sd(.58, .05)
+  u_hosp <- min(u_hosp, u_stabil)
+  u_draw <- c(Stabil = u_stabil, Hospitalisierung = u_hosp, Tod = 0)
+
+  # Gamma mit CV = 10 %; positive Gebühr.
+  shape <- 100
+  fee <- rgamma(1, shape = shape, scale = gebuehr_emp / shape)
+
+  # Gleiche Ziehung der Kontrollmatrix/Kosten/Utilities für beide Strategien.
+  # Nur die Programmstrategie erhält veränderte Übergänge und Programmgebühr.
+  a <- markov(P, kosten_draw, u_draw, z0 = z0_emp)
+  b <- markov(programmmatrix(P, rr), kosten_draw, u_draw,
+              gebuehr = fee, z0 = z0_emp)
+
+  c(delta_kosten = b$kosten - a$kosten,
+    delta_qalys = b$qalys - a$qalys,
+    rr = rr, gebuehr_jahr = fee)
+}
+
+# replicate() wiederholt die Funktion n_sim-mal; jede Spalte ist eine Ziehung.
+ziehungen <- replicate(n_sim, ziehe_psa())
+psa <- as.data.frame(t(ziehungen))
+psa$nmb_50000 <- 50000 * psa$delta_qalys - psa$delta_kosten
+
+psa_uebersicht <- data.frame(
+  kennzahl = c("Zusätzliche Kosten", "Zusätzliche QALYs", "Inkrementeller NMB"),
+  mittel = c(mean(psa$delta_kosten), mean(psa$delta_qalys), mean(psa$nmb_50000)),
+  p025 = c(unname(quantile(psa$delta_kosten, .025)),
+           unname(quantile(psa$delta_qalys, .025)),
+           unname(quantile(psa$nmb_50000, .025))),
+  p975 = c(unname(quantile(psa$delta_kosten, .975)),
+           unname(quantile(psa$delta_qalys, .975)),
+           unname(quantile(psa$nmb_50000, .975)))
+)
+knitr::kable(psa_uebersicht, digits = 3,
+  caption = "PSA: Erwartungswerte und 95%-Simulationsintervalle")
+cat("Anteil der Ziehungen mit NMB > 0 bei 50.000 Euro/QALY: ",
+    round(100 * mean(psa$nmb_50000 > 0), 1), "%\n")
+```
+
+**Interpretation:** Die 2,5%- und 97,5%-Quantile beschreiben die Streuung der simulierten Modellergebnisse, keine automatisch gültigen frequentistischen Konfidenzintervalle. Die PSA bildet die Unsicherheit der PS-Schätzung und die Korrelation der aus denselben Personen abgeleiteten Parameter nicht vollständig ab. Ein gemeinsamer patientenbasierter Bootstrap mit erneuter PS-Schätzung wäre eine weiterführende Analyse. Auch strukturelle Annahmen können nicht allein durch zusätzliche Ziehungen validiert werden.
+
+Die 1.000 Simulationen bestätigen im Durchschnitt das Ergebnis des deterministischen Hauptmodells. Telemonitoring führt zu Einsparungen von rund 313 € und einem geringen Verlust von 0,032 QALYs pro Ausgangsperson über zehn Jahre.
+
+Die Modellunsicherheit ist jedoch erheblich:
+- Kosten: Das 95%-Simulationsintervall reicht von knapp 4.000 € Einsparung bis zu rund 3.493 € Mehrkosten.
+- Gesundheitsnutzen: Die simulierten QALY-Differenzen reichen von −0,104 bis +0,038.
+- Kosteneffektivität: Der durchschnittliche inkrementelle NMB beträgt −1.266 €. Nur in 264 der 1.000 Ziehungen (26,4 %) ist der NMB bei der angenommenen Zahlungsbereitschaft von 50.000 €/QALY positiv.
+Fazit: Unter den gewählten Parameterverteilungen und Modellannahmen überwiegen somit die Szenarien, in denen Telemonitoring nicht kosteneffektiv ist. Gleichzeitig zeigt die PSA, dass auch günstige Ergebnisse möglich sind. Eine eindeutige Empfehlung für oder gegen das Programm lässt sich aufgrund der verbleibenden Parameter- und Strukturunsicherheit nicht ableiten. Die 26,4 % sind eine modellbasierte Wahrscheinlichkeit, keine empirisch nachgewiesene Wahrscheinlichkeit der Kosteneffektivität in der realen Versorgung.
+
+## Kosten-Effektivitäts-Ebene
+
+Jeder Punkt steht für eine PSA-Ziehung; horizontal die zusätzlichen QALYs, vertikal die zusätzlichen Kosten. Die gestrichelte Gerade ist die NMB-Nullgrenze. Punkte unterhalb der Geraden haben bei der angenommenen Schwelle einen positiven NMB. Die vier Quadranten zeigen die möglichen Kombinationen aus Kosten- und Nutzenänderung.
+
+```{r}
+#| label: psa-ebene
+ce_ebene <- ggplot(psa, aes(x = delta_qalys, y = delta_kosten)) +
+  geom_point(alpha = .35, size = 1.3) +
+  geom_abline(slope = schwelle, intercept = 0, linetype = "dashed") +
+  geom_hline(yintercept = 0, linewidth = .3) +
+  geom_vline(xintercept = 0, linewidth = .3) +
+  labs(title = "Kosten-Effektivitäts-Ebene – empirisch informierte PSA",
+       subtitle = "Gestrichelte Linie: 50.000 Euro je QALY (illustrativ)",
+       x = "Zusätzliche QALYs pro Ausgangsperson",
+       y = "Zusätzliche Kosten pro Ausgangsperson (Euro)") +
+  theme_minimal()
+print(ce_ebene)
+```
+
+Die Grafik visualisiert die 1.000 PSA-Simulationen. Jeder Punkt steht für eine mögliche Kombination aus zusätzlichen Kosten und zusätzlichen QALYs pro Ausgangsperson.
+
+Die vier Quadranten zeigen:
+- Oben rechts: höhere Kosten, mehr QALYs.
+- Unten rechts: geringere Kosten, mehr QALYs (Telemonitoring dominiert).
+- Oben links: höhere Kosten, weniger QALYs (Telemonitoring ist dominiert).
+- Unten links: geringere Kosten, aber auch weniger QALYs.
+Die gestrichelte Linie entspricht der hypothetischen Zahlungsbereitschaft von 50.000 € pro QALY. Alle Punkte unterhalb der Linie weisen einen positiven NMB auf, alle darüber einen negativen.
+
+Beispielsweise müsste bei einem Verlust von 0,05 QALYs mindestens 2.500 € eingespart werden, damit Telemonitoring noch kosteneffektiv wäre.
+
+**Fazit**: Die meisten Punkte liegen links der vertikalen Nulllinie und oberhalb der gestrichelten Linie. Das bedeutet, dass in den meisten Simulationen Gesundheitsverluste auftreten und mögliche Kosteneinsparungen nicht ausreichen, um diese aufzuwiegen. Nur 26,4 % der Punkte liegen unterhalb der Kosteneffektivitätsgrenze. Die breite Streuung verdeutlicht zugleich die erhebliche Modellunsicherheit.
+
+## Cost-Effectiveness Acceptability Curve (CEAC)
+
+Die Kurve zeigt für verschiedene angenommene Zahlungsbereitschaften den Anteil der iterierten Modelle, in denen der NMB positiv ist. Sie ist nicht zwingend monoton, insbesondere wenn die Intervention in manchen Ziehungen QALYs verliert. Sie zeigt eine **unter Modellannahmen simulierte** Wahrscheinlichkeit der Kosteneffektivität, keine objektive Wahrscheinlichkeit einer erfolgreichen Intervention.
+
+```{r}
+#| label: ceac
+# Für jede hypothetische Zahlungsbereitschaft: Anteil der Ziehungen mit NMB > 0.
+ceac <- data.frame(schwelle = seq(0, 100000, by = 2500)) |>
+  mutate(wahrscheinlichkeit = vapply(schwelle, function(s) {
+    mean(s * psa$delta_qalys - psa$delta_kosten > 0)
+  }, numeric(1)))
+
+ggplot(ceac, aes(x = schwelle, y = wahrscheinlichkeit)) +
+  geom_line(linewidth = 1.1) +
+  scale_y_continuous(limits = c(0, 1), labels = function(x) paste0(round(100*x), "%")) +
+  labs(title = "Cost-Effectiveness Acceptability Curve (CEAC)",
+       x = "Hypothetische Zahlungsbereitschaft (Euro pro QALY)",
+       y = "Anteil der PSA-Ziehungen mit positivem NMB") +
+  theme_minimal()
+```
+
+Die Cost-Effectiveness Acceptability Curve (CEAC) zeigt, wie sich der Anteil kosteneffektiver Simulationen verändert, wenn wir die Zahlungsbereitschaft pro QALY variieren.
+- Bei 0 €/QALY zählen ausschließlich die Kosten. In rund 55 % der Simulationen spart Telemonitoring Geld.
+- Bei 25.000 €/QALY liegt der Anteil kosteneffektiver Simulationen bei rund 40 %.
+- Bei 50.000 €/QALY beträgt er 26,4 %.
+- Bei 100.000 €/QALY sind es nur noch rund 20 %.
+Warum fällt die Kurve? In unserem Modell gehen die Kosteneinsparungen häufig mit QALY-Verlusten einher. Je höher wir ein QALY bewerten, desto stärker fallen diese Gesundheitsverluste gegenüber den Einsparungen ins Gewicht.
+
+Fazit: Eine höhere Zahlungsbereitschaft führt in diesem Modell nicht zu einer günstigeren Bewertung des Telemonitorings. Im Gegenteil: Sie macht dessen modellierte Gesundheitsverluste schwerwiegender. Die CEAC verdeutlicht somit, dass die negative Kosteneffektivitätsbewertung wesentlich durch die modellierten QALY-Verluste bestimmt wird.
+
+# Fazit und Grenzen
+
+Die datenbasierte Parametrisierung verbessert die Transparenz darüber, welche Annahmen aus den synthetischen Beobachtungen stammen. Der Unterschied zum theoretischen Modell ist jedoch nicht einfach auf einen einzelnen Parameter zurückzuführen: Ausgangsverteilung, Übergänge, Kosten, Nutzwerte und Übertragung der Programmwirkung unterscheiden sich.
+
+- Die Übergänge für 2024→2025 und 2025-Kosten sind dateninformiert; die zehnjährige Entwicklung ist eine Projektion.
+- Das IRR für wiederholte Aufnahmen ist nicht als jährliche Übergangshazard identifiziert. Die gewählte Brücke und ihre Mortalitätsfolgen sind ein strukturkritischer Modellbestandteil.
+- IPTW kann unbeobachtetes Confounding nicht ausschließen; marginale Balance ist nicht dasselbe wie Balance bedingt auf den Ausgangszustand.
+- Jahresendzustände, Sterbekosten, Utility-Dauer und ein zeitlich konstanter Programmeffekt sind zusätzliche Modellannahmen.
+- Das Vorzeichen des NMB ist abhängig von den Szenarien und einer illustrativen, nicht amtlichen QALY-Schwelle.
+
+**Take-home-Message:** Eine nachvollziehbare gesundheitsökonomische Evaluation verbindet Datenauswertung mit transparenten Modellannahmen und Unsicherheitsanalysen. Auch ein auf synthetischen Daten geschätztes Modell liefert keine Erstattungs- oder Versorgungsempfehlung.
+
+
+
+# Literatur und Reproduzierbarkeit
+
+- Daten: Die vier synthetischen CSV-Dateien aus dem Telemonitoring-Übungsprojekt; die Simulator-Lösungsdatei wird nicht verwendet.
+- [Health State Utilities of Patients with Heart Failure: A Systematic Literature Review (2021)](https://doi.org/10.1007/s40273-020-00984-6). Die berichteten EQ-5D-Interquartilbereiche über Studienmittelwerte sind keine Parametersicherheitsintervalle für diese synthetische Population.
+- [CHEERS 2022 Reporting Standards](https://doi.org/10.1136/bmj-2021-067975): transparente Berichterstattung von Quellen, Modellstruktur, Eingaben und Unsicherheit.
+- [IQWiG: Allgemeine Methoden](https://www.iqwig.de/methoden/methodenpapier/): Die in diesem Lehrskript verwendete Diskontierung und QALY-Schwelle sind Übungseinstellungen, keine amtliche Vorgabe.
+
+Der feste Seed macht die PSA bei gleicher Softwareumgebung reproduzierbar. Die verwendeten Paket- und R-Versionen werden nachfolgend dokumentiert.
+
+```{r}
+#| label: software-versionen
+sessionInfo()
+```
