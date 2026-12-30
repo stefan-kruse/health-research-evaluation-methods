@@ -2,7 +2,7 @@
 
 **Reproducible, step-by-step examples of quantitative research methods for health services research, public health, and policy evaluation.**
 
-This repository contains applied analyses written in **R** and **Quarto**. It illustrates how randomized and observational study designs, statistical models, causal inference approaches, and simulation methods can be implemented, diagnosed, and interpreted in the evaluation of health interventions.
+This repository contains applied analyses written in **R** and **Quarto**. It illustrates how randomized and observational study designs, statistical models, causal inference approaches, simulation methods, and time-to-event analyses can be implemented, diagnosed, and interpreted in the evaluation of health interventions.
 
 Each module combines annotated R code with explanations of the research question, estimands, assumptions, diagnostic checks, results, and methodological limitations. The accompanying Quarto documents are written in German.
 
@@ -10,7 +10,7 @@ Each module combines annotated R code with explanations of the research question
 
 ## Available modules
 
-The five available analyses are organized into two complementary tracks.
+The six available analyses are organized into three complementary tracks: randomized evaluation and trial design, observational studies and causal inference, and survival analysis.
 
 ### 01 · Randomized evaluation and trial design
 
@@ -27,17 +27,24 @@ The following three analyses build on a **shared synthetic observational dataset
 
 | Analysis | Focus | Methods and concepts | Files |
 | --- | --- | --- | --- |
-| **02.1 · Group comparisons and regression adjustment** | Comparing HF-related hospitalizations in 2025 before and after adjustment for observed baseline differences | Descriptive group comparisons; **OLS, Poisson, and negative-binomial regression**; absolute differences versus relative rates; offsets for observed person-time; robust standard errors; checks for overdispersion and model instability | [Quarto source](analysis/02-observational-causal-inference/01-poisson regression.qmd) · [HTML report](analysis/02-observational-causal-inference/01-poisson regression.html) |
-| **02.2 · Propensity score matching and weighting** | Making intervention and control groups more comparable using observed characteristics | Logistic propensity-score estimation; **common support**; nearest-neighbor **matching**; **standardized mean differences (SMDs)** and love plots; **ATT** versus **ATE**; stabilized **inverse probability of treatment weighting (IPTW)**; weight trimming and sensitivity analysis; weighted OLS and Poisson estimation | [Quarto source](analysis/02-observational-causal-inference/02-propensity-score-matching & weighting.qmd) · [HTML report](analysis/02-observational-causal-inference/02-propensity-score-matching & weighting.html) |
+| **02.1 · Group comparisons and regression adjustment** | Comparing HF-related hospitalizations in 2025 before and after adjustment for observed baseline differences | Descriptive group comparisons; **OLS, Poisson, and negative-binomial regression**; absolute differences versus relative rates; offsets for observed person-time; robust standard errors; checks for overdispersion and model instability | [Quarto source](analysis/02-observational-causal-inference/01-poisson%20regression.qmd) · [HTML report](analysis/02-observational-causal-inference/01-poisson%20regression.html) |
+| **02.2 · Propensity score matching and weighting** | Making intervention and control groups more comparable using observed characteristics | Logistic propensity-score estimation; **common support**; nearest-neighbor **matching**; **standardized mean differences (SMDs)** and love plots; **ATT** versus **ATE**; stabilized **inverse probability of treatment weighting (IPTW)**; weight truncation (winsorization) and sensitivity analysis; weighted OLS and Poisson estimation | [Quarto source](analysis/02-observational-causal-inference/02-propensity-score-matching%20%26%20weighting.qmd) · [HTML report](analysis/02-observational-causal-inference/02-propensity-score-matching%20%26%20weighting.html) |
 | **02.3 · Difference-in-Differences (DiD)** | Comparing changes in annualized HF hospitalization rates before and after the 2025 program start | Group trajectories for **2023–2025**; descriptive DiD contrasts; **two-way fixed effects** with person and year effects; person-clustered inference; pre-period trend comparisons; **IPTW-weighted DiD**; follow-up duration and mortality as interpretation challenges | [Quarto source](analysis/02-observational-causal-inference/03-difference-in-differences.qmd) · [HTML report](analysis/02-observational-causal-inference/03-difference-in-differences.html) |
 
 The observational modules are **independently executable**: each imports and prepares its own data rather than relying on objects created by another analysis. They use the same underlying CSV files and variable definitions, but address different estimands and identifying assumptions. **Regression adjustment, PSM/IPTW, and DiD do not automatically eliminate unobserved confounding.**
 
+### 03 · Survival analysis and competing risks
+
+This module extends the same synthetic observational study by examining **time to the first heart-failure (HF) hospitalization** during the 2025 follow-up period, rather than only the number of hospital admissions. Death before the first HF hospitalization is treated as a competing event when estimating cumulative incidence.
+
+| Analysis | Focus | Methods and concepts | Files |
+| --- | --- | --- | --- |
+| **03.1 · Time-to-event analysis and competing risks** | Comparing time to the first HF hospitalization and the 365-day cumulative incidence of hospitalization between program participants and nonparticipants | **Kaplan–Meier curves**; unadjusted, covariate-adjusted and stabilized **IPTW-weighted Cox proportional-hazards models**; **hazard ratios (HRs)** with confidence intervals; Schoenfeld-residual diagnostics; weighted and Cox-standardized survival curves; **Aalen–Johansen estimation** of unadjusted and IPTW-weighted cumulative incidence with death as a competing event | [Quarto source](analysis/03-survival-analysis/01-time-to-event.qmd) · [HTML report](analysis/03-survival-analysis/01-time-to-event.html) |
+
+The module illustrates how adjustment for observed baseline characteristics may change results in nonrandomized studies, and why hazard ratios, cumulative incidence and absolute risk differences must be interpreted separately. Like the preceding observational analyses, it uses the shared synthetic CSV files and imports its own data.
+
 Where a rendered `.html` report is included alongside a `.qmd` source file, it can be downloaded and opened in a web browser. GitHub's file preview does not necessarily render HTML reports as a webpage.
 
-### Planned extensions
-
-Further modules may address **survival analysis**, competing risks, and **health economic modeling**. These topics are not included among the five analyses listed above.
 
 ## Getting started
 
@@ -52,7 +59,8 @@ The required R packages are listed in the individual `.qmd` files. To install th
 ```r
 install.packages(c(
   "dplyr", "ggplot2", "knitr", "fixest", "modelsummary",
-  "labelled", "vtable", "explore", "MatchIt", "cobalt", "broom"
+  "labelled", "vtable", "explore", "MatchIt", "cobalt", "broom",
+  "survival", "tidyr"
 ))
 ```
 
@@ -67,9 +75,14 @@ For example:
 ```bash
 quarto render analysis/01-randomized-evaluation/01-cluster-rct-evaluation.qmd
 quarto render analysis/01-randomized-evaluation/02-rct-design-and-power.qmd
+quarto render analysis/03-survival-analysis/01-time-to-event.qmd
 ```
 
-For the observational track, open the selected `.qmd` file in `analysis/02-observational-causal-inference/` and render it from RStudio or the command line.
+For the observational track, open the selected `.qmd` file in `analysis/02-observational-causal-inference/` and render it from RStudio or the command line. Quote command-line paths that contain spaces or special characters, for example:
+
+```bash
+quarto render "analysis/02-observational-causal-inference/01-poisson regression.qmd"
+```
 
 ### Synthetic input data
 
@@ -79,7 +92,7 @@ For the observational track, open the selected `.qmd` file in `analysis/02-obser
 - `data/versicherte.csv` — synthetic insured persons and baseline information.
 - `data/hf_aufnahmen.csv` — synthetic heart-failure hospitalization events.
 
-**Observational analyses (02.1–02.3):**
+**Observational and survival analyses (02.1–02.3, 03.1):**
 
 - `data/01_versicherte_baseline.csv` — baseline characteristics and program participation.
 - `data/02_versichertenjahre_panel.csv` — person-year outcomes, costs, and observation time for 2023–2025.
@@ -99,6 +112,7 @@ These modules are **methodological demonstrations, not real-world clinical evalu
 - In the cluster-RCT analyses, treatment assignment is randomized at the **practice level**, and inference must account for that clustering. The power module also examines empirical Type I error because conventional inference may be imperfect with relatively few clusters.
 - The observational analyses depend on stronger identifying assumptions: regression adjustment and propensity-score methods cannot rule out residual or unmeasured confounding; DiD additionally relies on **parallel untreated trends** and the absence of relevant differential shocks.
 - Differences between **absolute changes in annualized individual rates** and **relative incidence rate ratios** matter, particularly when follow-up times vary. Mortality may also affect the interpretation of hospitalization outcomes.
+- In time-to-event analyses, a **hazard ratio is not a risk ratio**. Kaplan–Meier curves treating competing deaths as censored do not estimate the actual cumulative incidence of hospitalization; Aalen–Johansen estimation accounts for the competing event. Weighted results remain subject to the assumptions of propensity-score adjustment, including overlap, balance, and no relevant unmeasured confounding.
 
 The repository is intended for **methodological learning, reproducibility, and research training**, not for clinical decision-making.
 

@@ -360,8 +360,8 @@ evaluation.</strong></p>
 <p>This repository contains applied analyses written in
 <strong>R</strong> and <strong>Quarto</strong>. It illustrates how
 randomized and observational study designs, statistical models, causal
-inference approaches, and simulation methods can be implemented,
-diagnosed, and interpreted in the evaluation of health
+inference approaches, simulation methods, and time-to-event analyses can
+be implemented, diagnosed, and interpreted in the evaluation of health
 interventions.</p>
 <p>Each module combines annotated R code with explanations of the
 research question, estimands, assumptions, diagnostic checks, results,
@@ -373,8 +373,9 @@ Scenarios, parameters, and estimated intervention effects are
 illustrative.</p>
 <div id="available-modules" class="section level2">
 <h2>Available modules</h2>
-<p>The five available analyses are organized into two complementary
-tracks.</p>
+<p>The six available analyses are organized into three complementary
+tracks: randomized evaluation and trial design, observational studies
+and causal inference, and survival analysis.</p>
 <div id="randomized-evaluation-and-trial-design" class="section level3">
 <h3>01 · Randomized evaluation and trial design</h3>
 <table>
@@ -472,10 +473,10 @@ support</strong>; nearest-neighbor <strong>matching</strong>;
 <strong>standardized mean differences (SMDs)</strong> and love plots;
 <strong>ATT</strong> versus <strong>ATE</strong>; stabilized
 <strong>inverse probability of treatment weighting (IPTW)</strong>;
-weight trimming and sensitivity analysis; weighted OLS and Poisson
-estimation</td>
-<td><a href="analysis/02-observational-causal-inference/02-propensity-score-matching%20&amp;%20weighting.qmd">Quarto
-source</a> · <a href="analysis/02-observational-causal-inference/02-propensity-score-matching%20&amp;%20weighting.html">HTML
+weight truncation (winsorization) and sensitivity analysis; weighted OLS
+and Poisson estimation</td>
+<td><a href="analysis/02-observational-causal-inference/02-propensity-score-matching%20%26%20weighting.qmd">Quarto
+source</a> · <a href="analysis/02-observational-causal-inference/02-propensity-score-matching%20%26%20weighting.html">HTML
 report</a></td>
 </tr>
 <tr class="odd">
@@ -500,16 +501,59 @@ underlying CSV files and variable definitions, but address different
 estimands and identifying assumptions. <strong>Regression adjustment,
 PSM/IPTW, and DiD do not automatically eliminate unobserved
 confounding.</strong></p>
+</div>
+<div id="survival-analysis-and-competing-risks" class="section level3">
+<h3>03 · Survival analysis and competing risks</h3>
+<p>This module extends the same synthetic observational study by
+examining <strong>time to the first heart-failure (HF)
+hospitalization</strong> during the 2025 follow-up period, rather than
+only the number of hospital admissions. Death before the first HF
+hospitalization is treated as a competing event when estimating
+cumulative incidence.</p>
+<table>
+<colgroup>
+<col width="25%" />
+<col width="25%" />
+<col width="25%" />
+<col width="25%" />
+</colgroup>
+<thead>
+<tr class="header">
+<th>Analysis</th>
+<th>Focus</th>
+<th>Methods and concepts</th>
+<th>Files</th>
+</tr>
+</thead>
+<tbody>
+<tr class="odd">
+<td><strong>03.1 · Time-to-event analysis and competing
+risks</strong></td>
+<td>Comparing time to the first HF hospitalization and the 365-day
+cumulative incidence of hospitalization between program participants and
+nonparticipants</td>
+<td><strong>Kaplan–Meier curves</strong>; unadjusted, covariate-adjusted
+and stabilized <strong>IPTW-weighted Cox proportional-hazards
+models</strong>; <strong>hazard ratios (HRs)</strong> with confidence
+intervals; Schoenfeld-residual diagnostics; weighted and
+Cox-standardized survival curves; <strong>Aalen–Johansen
+estimation</strong> of unadjusted and IPTW-weighted cumulative incidence
+with death as a competing event</td>
+<td><a href="analysis/03-survival-analysis/01-time-to-event.qmd">Quarto
+source</a> · <a href="analysis/03-survival-analysis/01-time-to-event.html">HTML
+report</a></td>
+</tr>
+</tbody>
+</table>
+<p>The module illustrates how adjustment for observed baseline
+characteristics may change results in nonrandomized studies, and why
+hazard ratios, cumulative incidence and absolute risk differences must
+be interpreted separately. Like the preceding observational analyses, it
+uses the shared synthetic CSV files and imports its own data.</p>
 <p>Where a rendered <code>.html</code> report is included alongside a
 <code>.qmd</code> source file, it can be downloaded and opened in a web
 browser. GitHub’s file preview does not necessarily render HTML reports
 as a webpage.</p>
-</div>
-<div id="planned-extensions" class="section level3">
-<h3>Planned extensions</h3>
-<p>Further modules may address <strong>survival analysis</strong>,
-competing risks, and <strong>health economic modeling</strong>. These
-topics are not included among the five analyses listed above.</p>
 </div>
 </div>
 <div id="getting-started" class="section level2">
@@ -526,7 +570,8 @@ topics are not included among the five analyses listed above.</p>
 modules, run:</p>
 <pre class="r"><code>install.packages(c(
   &quot;dplyr&quot;, &quot;ggplot2&quot;, &quot;knitr&quot;, &quot;fixest&quot;, &quot;modelsummary&quot;,
-  &quot;labelled&quot;, &quot;vtable&quot;, &quot;explore&quot;, &quot;MatchIt&quot;, &quot;cobalt&quot;, &quot;broom&quot;
+  &quot;labelled&quot;, &quot;vtable&quot;, &quot;explore&quot;, &quot;MatchIt&quot;, &quot;cobalt&quot;, &quot;broom&quot;,
+  &quot;survival&quot;, &quot;tidyr&quot;
 ))</code></pre>
 </div>
 <div id="running-the-analyses" class="section level3">
@@ -542,10 +587,13 @@ text.</li>
 </ol>
 <p>For example:</p>
 <pre class="bash"><code>quarto render analysis/01-randomized-evaluation/01-cluster-rct-evaluation.qmd
-quarto render analysis/01-randomized-evaluation/02-rct-design-and-power.qmd</code></pre>
+quarto render analysis/01-randomized-evaluation/02-rct-design-and-power.qmd
+quarto render analysis/03-survival-analysis/01-time-to-event.qmd</code></pre>
 <p>For the observational track, open the selected <code>.qmd</code> file
 in <code>analysis/02-observational-causal-inference/</code> and render
-it from RStudio or the command line.</p>
+it from RStudio or the command line. Quote command-line paths that
+contain spaces or special characters, for example:</p>
+<pre class="bash"><code>quarto render &quot;analysis/02-observational-causal-inference/01-poisson regression.qmd&quot;</code></pre>
 </div>
 <div id="synthetic-input-data" class="section level3">
 <h3>Synthetic input data</h3>
@@ -558,7 +606,8 @@ baseline information.</li>
 <li><code>data/hf_aufnahmen.csv</code> — synthetic heart-failure
 hospitalization events.</li>
 </ul>
-<p><strong>Observational analyses (02.1–02.3):</strong></p>
+<p><strong>Observational and survival analyses (02.1–02.3,
+03.1):</strong></p>
 <ul>
 <li><code>data/01_versicherte_baseline.csv</code> — baseline
 characteristics and program participation.</li>
@@ -603,6 +652,13 @@ individual rates</strong> and <strong>relative incidence rate
 ratios</strong> matter, particularly when follow-up times vary.
 Mortality may also affect the interpretation of hospitalization
 outcomes.</li>
+<li>In time-to-event analyses, a <strong>hazard ratio is not a risk
+ratio</strong>. Kaplan–Meier curves treating competing deaths as
+censored do not estimate the actual cumulative incidence of
+hospitalization; Aalen–Johansen estimation accounts for the competing
+event. Weighted results remain subject to the assumptions of
+propensity-score adjustment, including overlap, balance, and no relevant
+unmeasured confounding.</li>
 </ul>
 <p>The repository is intended for <strong>methodological learning,
 reproducibility, and research training</strong>, not for clinical
