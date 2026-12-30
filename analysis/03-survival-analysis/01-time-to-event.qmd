@@ -1,0 +1,640 @@
+---
+title: "Zeit bis zur ersten HF-Hospitalisierung"
+subtitle: "Kaplan–Meier, Cox-Modelle und konkurrierendes Ereignis Tod · Modul 03.1"
+author: "Stefan Kruse"
+lang: de
+format:
+  html:
+    theme: cosmo
+    toc: true
+    number-sections: true
+    embed-resources: true
+execute:
+  echo: true
+  warning: true
+  message: false
+---
+
+> **Datenhinweis:** Alle Personen und Ergebnisse sind synthetisch.
+> Die Beispielanalysen sind keine Evidenz zur Wirksamkeit realer
+> Telemonitoringprogramme.
+
+# Pakete und Daten einlesen
+
+## Benötigte R-Pakete
+
+Installiere die folgenden Pakete bei Bedarf einmalig über die R-Konsole:
+
+``` {r}
+# install.packages(c("ggplot2", "knitr", "dplyr", "labelled", "survival", "modelsummary", "tidyr"))
+```
+
+Die Pakete werden hier ausdrücklich geladen, sodass die verwendeten Funktionen im Skript erkennbar bleiben.
+
+```{r}
+#| label: pakete-regression
+
+library(ggplot2)   # Grafiken
+library(knitr)     # Tabellen
+library(dplyr)
+library(labelled)
+library(survival)
+library(modelsummary)
+library(tidyr)
+
+
+```
+
+## Importieren der CSV-Dateien
+
+Wir verwenden 4 der bereitgestellten CSV-Dateien:
+
+-   `01_versicherte_baseline.csv`: eine Zeile je Person; Ausgangsmerkmale, Hospitalisierungen vor 2025 und Programmteilnahme.
+-   `02_versichertenjahre_panel.csv`: eine Zeile je Person und Jahr; Beobachtungszeit und Kosten für 2023–2025.
+-   `03_ereigniszeit_2025.csv`: eine Zeile je Person; Hospitalisierungen in 2025.
+-   `datenwoerterbuch.csv`
+
+Die folgenden Pfade setzen diese Verzeichnisstruktur voraus:
+
+Beim Rendern führt Quarto die R-Befehle standardmäßig relativ zum Verzeichnis dieser `.qmd`-Datei aus. Deshalb führt `../../data/` zum Datenordner im Repository-Hauptverzeichnis.
+
+```{r}
+#| label: daten-einlesen
+
+# Verzeichnis mit den synthetischen CSV-Dateien
+ordner_daten <- "../../data"
+
+# Vollständige Dateipfade erstellen
+datei_baseline <- file.path(ordner_daten, "01_versicherte_baseline.csv")
+datei_panel <- file.path(ordner_daten, "02_versichertenjahre_panel.csv")
+datei_ereigniszeit_2025 <- file.path(ordner_daten, "03_ereigniszeit_2025.csv")
+
+# Vor dem Einlesen prüfen, ob beide Dateien existieren
+if (!file.exists(datei_baseline) || !file.exists(datei_panel)) {
+  stop("CSV-Dateien nicht gefunden. Bitte Ordnerstruktur und Dateipfade prüfen.")
+}
+
+# Eine Zeile je versicherter Person
+stamm <- read.csv(datei_baseline, stringsAsFactors = FALSE)
+
+# Eine Zeile je Person und Beobachtungsjahr
+panel <- read.csv(datei_panel, stringsAsFactors = FALSE)
+
+# Eine Zeile je versicherter Person
+ereigniszeit <- read.csv(datei_ereigniszeit_2025, stringsAsFactors = FALSE)
+
+# Überblick über die importierten Daten
+cat("Personen im Baseline-Datensatz:", nrow(stamm), "\n")
+cat("Personenjahre im Panel-Datensatz:", nrow(panel), "\n")
+table(panel$jahr)
+
+```
+
+## Merge Stammdaten mit outcomes
+
+Für die Regressionsanalysen benötigen wir **eine Zeile je Person**. Dazu nehmen wir die Ausgangsmerkmale aus `stamm` und ergänzen die Outcomes und Beobachtungszeiten für das Jahr 2025 aus `panel`.
+
+```{r}
+#| label: merging
+
+# 1. Prüfen, ob Personen eindeutig identifiziert werden können
+if (any(duplicated(stamm$person_id))) {
+  stop("Die Baseline-Datei enthält doppelte Personen-IDs.")
+}
+
+if (any(duplicated(panel[c("person_id", "jahr")]))) {
+  stop("Im Panel gibt es doppelte Kombinationen aus Person und Jahr.")
+}
+
+# 2. Nur das Programmjahr 2025 auswählen
+panel_2025 <- panel[panel$jahr == 2025, ]
+
+# 3. Benötigte Variablen aus den beiden Datensätzen definieren
+nach <- panel_2025[, c(
+  "person_id",
+  "hf_hosp_rate_365",
+  "gkv_gesamtkosten_eur",
+  "beobachtungstage"
+)]
+
+nach2 <- ereigniszeit[, c("person_id", "hf_hosp_2025", "zeit_bis_hf_oder_zensur_tage", "erstes_hf_ereignis", "tod_2025")]
+
+
+# 4. Klarstellen, dass die Variablen aus dem Paneldatensatz das Jahr 2025 betreffen
+names(nach) <- c(
+  "person_id",
+  "hf_hosp_rate_post_annual",
+  "gkv_gesamtkosten_post",
+  "beobachtungstage_post"
+)
+
+
+# 5. Daten anhand der Personen-ID miteinander verbinden
+#    all.x = TRUE: alle Personen aus dem Baseline-Datensatz behalten
+analyse <- merge(stamm, nach, by = "person_id", all.x = TRUE)
+
+analyse <- merge(analyse, nach2, by = "person_id", all.x = TRUE)
+
+# Ändern der Reihenfolge
+analyse <- analyse |>
+  relocate(hf_hosp_2025, hf_hosp_rate_post_annual, .after = hf_hosp_2024)
+
+# 6. Sicherstellen, dass jede Person genau einmal vorkommt
+if (nrow(analyse) != nrow(stamm)) {
+  stop("Nach dem Zusammenführen stimmt die Anzahl der Personen nicht.")
+}
+
+if (any(is.na(analyse))) {
+  stop("Im Analysedatensatz fehlen Werte. Bitte den Datenimport prüfen.")
+}
+
+if (any(analyse$beobachtungstage_post <= 0)) {
+  stop("Alle Personen benötigen eine positive Beobachtungszeit.")
+}
+
+if (!all(analyse$teilnahme %in% c(0, 1))) {
+  stop("Die Programmteilnahme muss mit 0 oder 1 kodiert sein.")
+}
+
+# 7. Lesbare Gruppennamen für Tabellen und Grafiken erstellen
+# Aus der num. Variable teilnahme eine neue Faktorvariable erstellen
+analyse$gruppe <- factor(
+  analyse$teilnahme,
+  levels = c(0, 1),
+  labels = c("Kontrolle", "Telemonitoring")
+)
+
+# 8. Sortierung der Variablen ändern
+analyse <- analyse |>
+  relocate(gruppe, .after = teilnahme)
+
+
+analyse <- analyse |>
+  relocate(person_id, hf_hosp_2023, hf_hosp_2024, hf_hosp_2025, hf_hosp_rate_post_annual, beobachtungstage_post, teilnahme, gruppe)
+```
+
+**Warum `merge()`?** Die Baseline- und die Paneldatei enthalten jeweils die Variable `person_id`. Über diese gemeinsame ID lassen sich die Angaben zu derselben Person zusammenführen. Mit `all.x = TRUE` behalten wir alle Baseline-Personen; die anschließenden Prüfungen zeigen, ob für jemanden Angaben aus dem Jahr 2025 fehlen.
+
+## Variablenlabels und Codebook erstellen
+
+```{r}
+
+# Datenwörterbuch importieren
+woerterbuch <- read.csv(
+  file.path(ordner_daten, "datenwoerterbuch.csv"),
+  fileEncoding = "UTF-8"
+)
+
+# Doppelte Einträge entfernen
+woerterbuch <- woerterbuch[!duplicated(woerterbuch$variable), ]
+
+# Variablennamen und deutsche Bezeichnungen verknüpfen
+labels <- setNames(woerterbuch$deutsche_bezeichnung,
+  woerterbuch$variable)
+
+# Umbenannte Variablen aus dem Panel berücksichtigen
+post_variablen <- c(
+  hf_hosp_rate_post_annual = "hf_hosp_rate_365",
+  gkv_gesamtkosten_post = "gkv_gesamtkosten_eur",
+  beobachtungstage_post = "beobachtungstage",
+  programmkosten_post = "programmkosten_eur"
+)
+
+# Labels für die umbenannten Variablen erzeugen
+post_labels <- labels[post_variablen]
+post_labels <- paste0(post_labels, " (Nachperiode 2025)")
+names(post_labels) <- names(post_variablen)
+
+# Alle verfügbaren Labels zusammenführen
+labels <- c(labels, post_labels)
+
+# Nur vorhandene Variablen mit gültigen Labels berücksichtigen
+labels <- labels[names(labels) %in% names(analyse)]
+labels <- labels[!is.na(labels) & nzchar(labels)]
+
+# Labels direkt dem gesamten Dataframe zuweisen
+analyse <- labelled::set_variable_labels(
+  analyse,
+  .labels = as.list(labels)
+)
+
+# Alle Variablen und ihre Labels anzeigen
+labelled::look_for(analyse) |>
+  dplyr::select(variable, label, col_type, missing) |>
+  knitr::kable(
+    col.names = c("Variable", "Variablenlabel", "Datentyp", "Fehlwerte")
+  )
+
+```
+
+
+# Zielgröße, Beobachtungszeit und Zensierung
+
+Die vorangehenden Module modellierten **wie oft** eine HF-Hospitalisierung eintritt. Hier interessiert **wann erstmals** eine HF-Hospitalisierung nach dem 1. Januar 2025 auftritt. Versicherte können bis zu 365 Tage nachbeobachtet werden; Tod ohne vorherige Hospitalisierung beendet die Möglichkeit einer späteren ersten Hospitalisierung.
+
+Eine Hazard Ratio vergleicht **momentane Ereignisraten unter Personen, die das Ereignis noch nicht erlebt haben**, nicht die jährliche Wahrscheinlichkeit einer Hospitalisierung. Die Teilnahme ist nicht randomisiert; auch adjustierte Survival-Ergebnisse verlangen kausale Identifikationsannahmen.
+
+```{r}
+#| label: survival-setup
+
+# Der folgende Befehl prüft, ob das R-Paket survival installiert und ladbar ist.
+if (!requireNamespace("survival", quietly = TRUE)) stop("install.packages('survival')")
+
+# mit stopifnot() prüfen wir 3 Bedingungen:
+# 1. Alle Personen müssen eine positive Beobachtungsdauer haben (mindestens einen Tag).
+# 2. Keine Beobachtungsdauer darf länger als 365 Tage sein.
+# 3. Der Ereignisindikator darf ausschließlich die Werte 0 (kein Ereignis) und 1 (Ereignis) enthalten.
+
+stopifnot(all(analyse$zeit_bis_hf_oder_zensur_tage > 0 & 
+                analyse$zeit_bis_hf_oder_zensur_tage <= 365),
+          all(analyse$erstes_hf_ereignis %in% 0:1))
+
+```
+
+```{r}
+#| label: survival-population
+
+knitr::kable(analyse %>% group_by(teilnahme) %>%
+  summarise(n = n(), erste_hf_ereignisse = sum(erstes_hf_ereignis),
+            todesfaelle = sum(tod_2025),
+            beobachtungstage_post = mean(beobachtungstage_post),
+            .groups = "drop"), digits = 1)
+78/1148*100
+60/852*100
+```
+**Interpretation:** Erste HF-Hospitalisierung: In der Kontrollgruppe wurden (624/1148)= 54,4 % der Personen mindestens einmal wegen Herzinsuffizienz hospitalisiert, gegenüber 458/852 = 53,8 % in der Telemonitoring-Gruppe.
+D.h. der (unadjustierte) Unterschied beträgt lediglich −0,6 Prozentpunkte.
+
+Sterblichkeit: Mit 6,8 % beziehungsweise 7,0 % ist die beobachtete Sterblichkeit in beiden Gruppen sehr ähnlich.
+
+Beobachtungsdauer: Die durchschnittliche Beobachtungsdauer beträgt 351 beziehungsweise 353 Tage und ist damit ebenfalls nahezu identisch.
+Sie liegt unter 365 Tagen, weil einige Versicherte vor Jahresende versterben.
+
+Die bisherige Tabelle sagt nur, ob eine Person mindestens einmal hospitalisiert wurde – nicht, wann.
+
+Mit der anschließenden Survival-Analyse untersuchen wir dagegen, ob Telemonitoring die Zeit bis zur ersten HF-Hospitalisierung verlängert.
+
+Außerdem zählt die Tabelle wiederholte Hospitalisierungen nicht mehrfach.
+Deshalb können sich diese Ergebnisse von unseren bisherigen Analysen der Hospitalisierungsrate unterscheiden.
+
+Methodischer Hinweis: Tod verhindert weitere Hospitalisierungen und stellt daher ein konkurrierendes Ereignis (Competing Risk) dar.
+Eine Kaplan-Meier-Analyse, die Todesfälle einfach zensiert, ist deshalb nicht ohne Weiteres als Wahrscheinlichkeit einer Hospitalisierung zu interpretieren.
+
+**Take-home message**
+Ergebnisinterpretation: Die Anteile der Versicherten mit mindestens einer HF-Hospitalisierung unterscheiden sich zwischen Telemonitoring (53,8 %) und Kontrollgruppe (54,4 %) nur geringfügig.
+Auch Sterblichkeit und durchschnittliche Beobachtungsdauer sind in beiden Gruppen ähnlich.
+
+Fazit: Der rein deskriptive Vergleich zeigt kaum Unterschiede im Auftreten einer ersten Hospitalisierung.
+Ob das Telemonitoring den Zeitpunkt der ersten Hospitalisierung beeinflusst, untersuchen wir anschließend mittels Survival-Analyse.
+Dabei müssen wir insbesondere die unterschiedliche Beobachtungsdauer, die nicht zufällige Programmteilnahme und Todesfälle als konkurrierendes Ereignis berücksichtigen.
+
+
+# Kaplan–Meier Survival Funktion
+
+```{r}
+#| label: km
+
+# Survival-Objekt erstellen
+S <- survival::Surv(analyse$zeit_bis_hf_oder_zensur_tage,
+                    analyse$erstes_hf_ereignis)
+# Die Funktion Surv() kombiniert zwei Informationen für jede Person:
+# time:	Anzahl Tage bis zur ersten HF-Hospitalisierung oder bis zur Zensierung
+# event:	1 = Erste HF-Hospitalisierung beobachtet; 0 = keine beobachtete HF-Hospitalisierung bis zur Zensierung
+
+# jetzt berechnen wir für beide Gruppen getrennt die Kaplan-Meier-Kurve.
+km <- survival::survfit(S ~ gruppe, data = analyse) 
+
+# Die Survival-Funktion gibt die geschätzte Wahrscheinlichkeit an, bis zum Zeitpunkt \(t\) noch keine erste HF-Hospitalisierung erlebt zu haben.
+
+print(summary(km, times = c(90,180,365), extend = TRUE))
+
+plot(km, col = c("#3D6B83", "#CA7956"), lwd = 2,
+     xlab = "Tage seit Programmstart", ylab = "Ohne erste HF-Hospitalisierung",
+     main = "Kaplan–Meier: rohe Gruppenunterschiede", mark.time = TRUE)
+legend("topright", legend = c("Kontrolle", "Telemonitoring"),
+       lty = 1, lwd = 2, col = c("#3D6B83", "#CA7956"), bty = "n")
+
+# Beispiel: ein Kaplan-Meier-Wert von 0,80 an Tag 100 bedeuten, dass die geschätzte Wahrscheinlichkeit, bis dahin ohne erste HF-Hospitalisierung zu bleiben, 80 % beträgt.
+
+```
+
+**Interpretation:** Ein wichtiger Vorteil der Survival-Analyse ist, dass sie berücksichtigt, wie lange Personen bis zu einer ersten Hospitalisierung oder Zensierung beobachtet werden.
+
+**Einschränkungen:** Eine niedrigere Kurve bedeutet, dass die erste Hospitalisierung früher/häufiger eintritt.
+Dieser **unadjustierte** Kaplan–Meier-Vergleich ist wegen der selektiven Programmteilnahme nicht kausal.
+Dh. Unterschiede zwischen den Gruppen können weiterhin durch Alter, Erkrankungsschwere oder Vorerkrankungen entstehen. Wir schätzen damit noch keinen kausalen Programmeffekt.
+
+Außerdem sind bei Tod als konkurrierendem Ereignis `1 - KM` und die tatsächliche kumulative Inzidenz nicht gleichzusetzen.
+In unserem Telemonitoringfall können Personen vor ihrer ersten Hospitalisierung versterben.
+Tod ist dann ein konkurrierendes Ereignis (Competing Risk), weil anschließend keine Hospitalisierung mehr auftreten kann.
+Die klassische Kaplan-Meier-Methode behandelt solche Todesfälle als Zensierungen.
+Das kann problematisch sein, weil die Annahme einer nicht informativen Zensierung verletzt sein kann.
+Insbesondere darf `1 − KM` dann nicht ohne Weiteres als tatsächliche kumulative Hospitalisierungswahrscheinlichkeit interpretiert werden.
+Für diese Fragestellung wäre eine Cumulative Incidence Function unter Berücksichtigung von Tod als konkurrierendem Ereignis geeigneter.
+
+
+# Cox-Regression: rohe, adjustierte und IPTW-gewichtete Hazard Ratios
+
+Wir berechnen im ersten Schritt ein Cox-Regressionsmodell ohne und mit Kontrollvariablen.
+```{r}
+#| label: cox-modelle_1
+
+cox_roh <- survival::coxph(S ~ teilnahme, data = analyse, x = TRUE)
+
+cox_adj <- survival::coxph(
+  S ~ teilnahme + alter_2025 + geschlecht + nyha + lvef_prozent +
+    diabetes + niereninsuffizienz + copd + hypertonie + digitalzugang +
+    laendlich + hf_hosp_2023 + hf_hosp_2024 +
+    log1p(gkv_kosten_2024_eur),
+  data = analyse, x = TRUE)
+summary(cox_adj)
+
+```
+
+Die Cox-Regression schätzt zunächst logarithmierte Hazard Ratios.
+Mit `exp()` wandeln wir diese in Hazard Ratios (HR) um: HR=e\^beta
+
+Die Hazard beschreibt das momentane Ereignisrisiko bei Personen, die bis zu diesem Zeitpunkt noch keine erste HF-Hospitalisierung hatten.
+
+| Hazard Ratio | Interpretation |
+|------------------------------------|------------------------------------|
+| HR = 1,00 | Kein Unterschied in der Hazard |
+| HR = 0,80 | Telemonitoring ist mit einer 20 % niedrigeren momentanen Hazard verbunden |
+| HR = 1,20 | Telemonitoring ist mit einer 20 % höheren momentanen Hazard verbunden |
+
+Wichtig: Eine HR von 0,80 bedeutet nicht, dass 20 % weniger Personen hospitalisiert werden oder dass die Zeit bis zur Hospitalisierung um 20 % steigt.
+Die Hazard Ratio beschreibt ein Verhältnis momentaner Ereignisraten.
+
+
+**Fazit:**
+Die Cox-Regression fragt, ob sich der Zeitpunkt der ersten Hospitalisierung zwischen den Gruppen unterscheidet. **Unadjustiertes Cox-Modell** (HR = 0,98): Ohne Berücksichtigung der Ausgangsmerkmale unterscheiden sich die momentanen Hospitalisierungshazards kaum zwischen den Gruppen.
+**Adjustiertes Cox-Modell** (HR = 0,74): Bei vergleichbarem Alter, Erkrankungsschwere und weiteren berücksichtigten Ausgangsmerkmalen weisen Programmteilnehmende eine um 26 % niedrigere momentane Hospitalisierungshazard auf.
+Dh Teilnehmende des Telemonitoringprogramms haben zu jedem Zeitpunkt eine um etwa 26 % geringere momentane Wahrscheinlichkeit, erstmals wegen Herzinsuffizienz ins Krankenhaus aufgenommen zu werden, sofern sie bis dahin noch nicht hospitalisiert wurden.
+
+Wichtig: Streng genommen handelt es sich um eine 26 % niedrigere Hazard (momentane Ereignisrate), nicht um eine um 26 % niedrigere Wahrscheinlichkeit, innerhalb eines Jahres hospitalisiert zu werden.
+
+Wir schätzen im nächsten Schritt ein **IPTW-gewichtetes Cox-Regressionsmodell** und berechnen hierfür zunächst propensity scores (siehe Skript 2).
+
+```{r}
+#| label: cox-modelle_2_iptw
+
+# Wir speichern die Regressionsformel als Vektor
+ps_formel <- teilnahme ~ alter_2025 + geschlecht + nyha +
+  lvef_prozent + diabetes + niereninsuffizienz + copd +
+  hypertonie + digitalzugang + laendlich + hf_hosp_2023 +
+  hf_hosp_2024 + log1p(gkv_kosten_2024_eur)
+
+# und schätzen eine logistische Regression
+ps <- glm(ps_formel, data = analyse, family = binomial())
+
+# Dann berechnen wir die fitted/ predicted values (y_hat) als vorhergesagte Wahrscheinlichkeiten.
+analyse$ps <- predict(ps, type = "response")
+labelled::var_label(analyse$ps) <- "Geschätzte Teilnahmewahrscheinlichkeit"
+
+p_teilnahme <- mean(analyse$teilnahme)
+
+# Zunächst die unveränderten geschätzten PS verwenden.
+analyse$w_stabil <- ifelse(
+                    analyse$teilnahme == 1, p_teilnahme / analyse$ps,
+                    (1 - p_teilnahme) / (1 - analyse$ps))
+
+stopifnot(all(analyse$ps > 0 & analyse$ps < 1))
+
+# Mit den geschätzten Gewichten berechnen das gewichtete Cox-Regressionsmodell
+# (mit robusten Standardfehlern)
+cox_iptw <- survival::coxph(S ~ teilnahme, data = analyse,
+                            weights = w_stabil, robust = TRUE,
+                            cluster = person_id, x = TRUE)
+summary(cox_iptw)
+
+```
+IPTW-Modell (HR = 0,76): Nach Gewichtung der Versicherten entsprechend ihrer Teilnahmewahrscheinlichkeit ist die Hazard in der Telemonitoring-Gruppe um etwa 24 % niedriger. Die beiden adjustierten Modelle liefern damit ähnliche Ergebnisse.
+
+Wichtig: Eine um 24 % niedrigere Hazard bedeutet nicht, dass 24 % weniger Personen hospitalisiert werden.
+Die Hazard Ratio vergleicht die momentane Ereignishäufigkeit unter den Personen, die bis zum jeweiligen Zeitpunkt noch keine erste HF-Hospitalisierung hatten.
+
+**Welches Modell ist zu bevorzugen?**
+```{r}
+#| label: modellvergleich
+
+modelle <- list("Unadjustiert" = cox_roh,
+               "Kovariatenadjustiert" = cox_adj,
+               "IPTW, stabilisiert" = cox_iptw)
+
+modelsummary::modelsummary(
+  modelle,
+  exponentiate = TRUE,
+  coef_map = c("teilnahme" = "Telemonitoring"),
+  statistic = "[{conf.low}, {conf.high}]",
+  fmt = 3,
+  gof_map = "nobs",
+  title = "Hazard Ratios der ersten HF-Hospitalisierung"
+)
+
+# Zusätzlich extrahieren wir die geschätzen Werte der Modelle und speichern die Ergebnisse als data.frame
+hr_tabelle <- data.frame(Modell = names(modelle),
+        HR = NA_real_, KI_unten = NA_real_, KI_oben = NA_real_)
+for (i in seq_along(modelle)) {
+  ergebnis <- summary(modelle[[i]])$conf.int
+  hr_tabelle$HR[i]       <- ergebnis["teilnahme", "exp(coef)"]
+  hr_tabelle$KI_unten[i] <- ergebnis["teilnahme", "lower .95"]
+  hr_tabelle$KI_oben[i]  <- ergebnis["teilnahme", "upper .95"]
+}
+
+knitr::kable(hr_tabelle, digits = 3,
+              caption = "Hazard Ratios der ersten HF-Hospitalisierung")
+
+knitr::kable(data.frame(modelle = c("unadjustiert", "adjustiert", "IPTW-gewichtet"),
+  hazard_ratio = exp(c(coef(cox_roh)["teilnahme"],
+                       coef(cox_adj)["teilnahme"],
+                       coef(cox_iptw)["teilnahme"]))), digits = 3)
+
+```
+
+
+Da wir mit IPTW den durchschnittlichen Programmeffekt in der gesamten untersuchten Population untersuchen wollen, empfiehlt sich das **IPTW-gewichtete Cox-Modell** (HR = 0,76) als primäre Survival-Analyse, sofern Kovariatenbalance, Overlap und effektive Stichprobengröße zufriedenstellend sind.
+
+Das **kovariatenadjustierte Cox-Modell** (HR = 0,74) eignet sich als ergänzende Analyse. Es schätzt eine bedingte Hazard Ratio; das IPTW-Modell eine marginale Hazard Ratio. Beide Effektmaße sind auch bei fehlendem Confounding nicht zwingend identisch.
+
+Eine wichtige Einschränkung: Die Cox-Regression schätzt hier die ursachenspezifische Hazard der ersten Hospitalisierung.
+Da Tod eine Hospitalisierung verhindert, sollte eine Versorgungsstudie zusätzlich eine Competing-Risks-Analyse durchführen (siehe unten), um die tatsächliche kumulative Wahrscheinlichkeit der ersten Hospitalisierung zu untersuchen.
+
+
+
+# Proportional-Hazards-Annahme prüfen
+Die Cox-Regression setzt in ihrer üblichen Form voraus, dass das Verhältnis der Hazards zwischen zwei Gruppen über die Zeit konstant bleibt (Proportional Hazards).
+
+Beispielsweise soll eine HR von 0,80 sowohl nach 30 als auch nach 180 Tagen gelten, obwohl sich die absoluten Hazards verändern dürfen.
+
+`cox.zph()` prüft diese Annahme anhand der Schoenfeld-Residuen.
+
+-   p < 0,05: Hinweis auf eine Verletzung der Proportional-Hazards-Annahme.
+-   p ≥ 0,05: Keine statistisch nachweisbare Verletzung.
+
+```{r}
+#| label: ph-test
+
+# Proportional-Hazards-Annahme prüfen
+survival::cox.zph(cox_roh) # Proportional-Hazards-Annahme OK
+survival::cox.zph(cox_adj) # Proportional-Hazards-Annahme OK
+survival::cox.zph(cox_iptw) # Proportional-Hazards-Annahme OK
+
+```
+
+#Plots
+## Forest Plot der Hazard Ratios
+
+```{r}
+#| label: cox-forest
+
+ggplot2::ggplot(hr_tabelle, ggplot2::aes(y = Modell, x = HR)) +
+  geom_vline(xintercept = 1, linetype = "dashed") +
+  geom_segment(aes(x = KI_unten, xend = KI_oben, yend = Modell), linewidth = .8) +
+  geom_point(size = 2.5) +
+  labs(x = "Hazard Ratio mit approximativem 95-%-KI", y = NULL,
+                title = "Erste HF-Hospitalisierung: Modellvergleich") +
+  theme_minimal()
+
+```
+
+## Gewichtete Kaplan–Meier Kurven
+
+```{r}
+#| label: gewichtet-km
+
+km_iptw <- survival::survfit(S ~ gruppe, data = analyse,
+                          weights = w_stabil)
+plot(
+  km_iptw,
+  col = c("#3D6B83", "#CA7956"),
+  lwd = 2,
+  xlab = "Tage seit Programmstart",
+  ylab = "Ohne erste HF-Hospitalisierung",
+  main = "IPTW-gewichtete Überlebenskurven"
+)
+legend(
+  "topright",
+  legend = c("Kontrolle", "Telemonitoring"),
+  col = c("#3D6B83", "#CA7956"),
+  lwd = 2,
+  bty = "n"
+)
+```
+
+Bei der Gewichtung werden die beobachteten Gruppen nach ihren
+Baseline-Eigenschaften neu zusammengesetzt. Die dargestellten Kurven
+sind **nicht automatisch kausal** und die normale `survfit`-Unsicherheit
+berücksichtigt das PS-Modell nicht vollständig.
+
+## Cox-standardisierte-Survival plot
+
+```{r}
+#| label: cox-standardisierte-kurven
+
+# 1. Zwei hypothetische Behandlungsszenarien
+daten_kontrolle <- analyse
+daten_telemonitoring <- analyse
+
+# Alle Personen einmal ohne und einmal mit Programm
+daten_kontrolle$teilnahme <- 0
+daten_telemonitoring$teilnahme <- 1
+
+# 2. Individuelle Überlebenskurven vorhersagen
+kurve_0 <- survival::survfit(cox_adj, newdata = daten_kontrolle)
+kurve_1 <- survival::survfit(cox_adj,newdata = daten_telemonitoring)
+
+# 3. Über alle 2.000 Personen mitteln
+kurven_std <- data.frame(tage = kurve_0$time,
+  Kontrolle = rowMeans(as.matrix(kurve_0$surv)),
+  Telemonitoring = rowMeans(as.matrix(kurve_1$surv)))
+
+# 4. Daten für die Grafik vorbereiten
+kurven_lang <- tidyr::pivot_longer(kurven_std,
+  cols = c(Kontrolle, Telemonitoring), names_to = "gruppe", values_to = "survival")
+
+# 5. Standardisierte Überlebenskurven darstellen
+ggplot2::ggplot(kurven_lang, ggplot2::aes(x = tage, y = survival, color = gruppe)) +
+  geom_step(linewidth = 1.1) + scale_color_manual(
+    values = c("Kontrolle" = "#3D6B83", "Telemonitoring" = "#CA7956")) +
+  labs(title = "Standardisierte Überlebenskurven",
+    subtitle = "Cox-adjustiert für die Ausgangsmerkmale aller Versicherten",
+    x = "Tage seit Programmstart",
+    y = "Geschätzter Anteil ohne erste HF-Hospitalisierung",
+    color = "Gruppe") + theme_minimal()
+```
+
+
+**Methodik**: Zur Darstellung der adjustierten Überlebenskurven verwenden wir eine marginale Standardisierung auf Grundlage des Cox-Modells. Für jede der 2.000 Personen wird die geschätzte Überlebensfunktion ohne erste HF-Hospitalisierung einmal mit und einmal ohne Telemonitoring vorhergesagt. Anschließend werden die individuellen Vorhersagen zu jedem Zeitpunkt gemittelt.
+**Interpretation**: Die resultierenden Kurven vergleichen dieselbe Versichertenpopulation unter zwei hypothetischen Behandlungsszenarien. Unterschiede zwischen den Kurven zeigen, wie stark das Telemonitoring nach Berücksichtigung der beobachteten Ausgangsmerkmale mit einer längeren Zeit ohne erste HF-Hospitalisierung verbunden ist.
+**Einschränkung**: Die Interpretation als kausaler Effekt setzt insbesondere eine angemessene Modellierung und das Fehlen relevanten unbeobachteten Confoundings voraus. Zudem wird Tod hier nicht als konkurrierendes Ereignis modelliert.
+
+
+
+# Competing Risk - Konkurrierendes Risiko Tod: Aalen–Johansen
+
+Ein Patient, der vor der ersten HF-Hospitalisierung stirbt, kann danach nicht mehr hospitalisiert werden. 
+Für die **kumulative Inzidenz** der ersten Hospitalisierung ist deshalb eine
+Competing-Risks-Auswertung sinnvoll. Bei Personen, die zuerst hospitalisiert werden und später versterben, 
+zählt die Hospitalisierung als das **erste** Ereignis.
+
+```{r}
+#| label: competing-risks
+
+library(survival)
+analyse$status <- factor(dplyr::case_when(
+    analyse$erstes_hf_ereignis == 1 ~ "Erste_HF",
+    analyse$erstes_hf_ereignis == 0 & analyse$tod_2025 == 1 ~ "Tod_ohne_HF",
+    analyse$erstes_hf_ereignis == 0 & analyse$tod_2025 == 0 ~ "Zensiert"),
+  levels = c("Zensiert", "Erste_HF", "Tod_ohne_HF"))
+
+# Competing Risks: Wir prüfen, ob die Ereigniszeit bei Verstorbenen ohne HF tatsächlich der verkürzten Beobachtungszeit entspricht:
+tod_ohne_hf <- subset(analyse, status == "Tod_ohne_HF")
+with(tod_ohne_hf, stopifnot(all(zeit_bis_hf_oder_zensur_tage == beobachtungstage_post)))
+
+# der Befehl vergleicht ausschließlich für Personen, die vor ihrer ersten HF-Hospitalisierung verstorben sind, die beiden Zeitangaben, um sicher zustellen, dass der AJ-Schätzer den Tod zum vorgesehenen Zeitpunkt berücksichtigt und nicht beispielsweise fälschlicherweise erst an Tag 365.
+
+
+
+#Aalen-Johansen Schätzer
+aj <- survival::survfit(Surv(zeit_bis_hf_oder_zensur_tage, status) ~ gruppe, data = analyse)
+
+summary(aj, times = 365)
+
+```
+
+Aalen–Johansen berücksichtigt die konkurrierenden Ereignistypen:
+- Noch am Leben und ohne erste HF-Hospitalisierung (S0)
+- Erste HF-Hospitalisierung bereits eingetreten (Erste_HF)
+- Tod vor der ersten HF-Hospitalisierung (Tod_ohne_HF)
+Die Ergebnisse `Pr()` beschreiben die geschätzten Zustandswahrscheinlichkeiten nach Gruppen. 
+Besonders relevant ist der Zustand **erste HF-Hospitalisierung**. Weil die Zuweisung nicht randomisiert war, sind dies zunächst **unadjustierte** kumulative Inzidenzen; auch sie liefern keine automatische kausale Interpretation.
+
+Die Ergebnisse zeigen die geschätzten Wahrscheinlichkeiten der drei möglichen Erstereignis-Zustände nach 365 Tagen:
+In der Telemonitoring-Gruppe ist die Wahrscheinlichkeit einer ersten HF-Hospitalisierung nach einem Jahr um 0,60 Prozentpunkte geringer. Der Unterschied ist deskriptiv sehr klein. Auch der Tod vor einer ersten Hospitalisierung tritt etwas seltener auf. Die Ergebnisse dieser unadjustierte Competing-Risks-Analyse passen somit zum unadjustierten Cox-Modell (HR = 0,98), das ebenfalls kaum einen Gruppenunterschied erkennen lässt.
+
+n.risk bezeichnet die Zahl der unmittelbar vor Tag 365 noch unter Risiko stehenden Personen. 
+n.event gibt die bis dahin insgesamt eingetretenen Erstereignisse beider Arten an.
+
+Wichtig: Das sind unadjustierte kumulative Inzidenzen, keine Hazard Ratios. Daraus lassen sich weder statistische Signifikanz noch ein kausaler Programmeffekt ableiten. Außerdem ist „Tod ohne HF“ nicht die Gesamtmortalität, da Todesfälle nach einer ersten HF-Hospitalisierung hier nicht mitgezählt werden.
+
+
+```{r}
+#| label: iptw-competing-risks
+
+
+aj_iptw <- survival::survfit(
+  survival::Surv(zeit_bis_hf_oder_zensur_tage, status) ~ gruppe,
+  data = analyse, weights = w_stabil
+)
+summary(aj_iptw, times = 365)
+
+```
+
+**Fazit**
+Während die unadjustierte Competing-Risks-Analyse lediglich einen Unterschied von 0,60 Prozentpunkten zeigt, ergibt sich nach IPTW-Gewichtung ein deutlich stärkerer Gruppenunterschied. Die geschätzte kumulative Inzidenz einer ersten HF-Hospitalisierung innerhalb eines Jahres liegt in der Telemonitoring-Gruppe um 8,95 Prozentpunkte niedriger. Dies entspricht einer relativ um 15,5 % niedrigeren kumulativen Inzidenz.
+
+Die Ergebnisse stimmen somit in ihrer Richtung mit den adjustierten Cox-Modellen überein. Anders als die Hazard Ratio ermöglicht der gewichtete Aalen-Johansen-Schätzer jedoch eine Interpretation in absoluten Ereigniswahrscheinlichkeiten unter Berücksichtigung des konkurrierenden Todesrisikos.
+
+Das Beispiel verdeutlicht, wie stark die Berücksichtigung beobachteter Ausgangsmerkmale die Ergebnisse nicht randomisierter Studien verändern kann. Eine kausale Interpretation setzt allerdings insbesondere ausreichenden Overlap, Kovariatenbalance und das Fehlen relevanter unbeobachteter Confounder voraus. Ohne Konfidenzintervalle für die Risikodifferenz lässt sich zudem keine Aussage über deren statistische Signifikanz treffen.
+
+Hinweis: Die Dezimalwerte bei n.risk und n.event entstehen durch die Gewichtung. Es handelt sich nicht um tatsächliche Personenzahlen.
