@@ -2,7 +2,7 @@
 
 **Reproducible, step-by-step examples of quantitative research methods for health services research, public health, and policy evaluation.**
 
-This repository contains applied analyses written in **R** and **Quarto**. It illustrates how randomized and observational study designs, statistical models, causal inference approaches, simulation methods, and time-to-event analyses can be implemented, diagnosed, and interpreted in the evaluation of health interventions.
+This repository contains applied analyses written in **R** and **Quarto**. It illustrates how randomized and observational study designs, statistical models, causal inference approaches, simulation methods, time-to-event analyses, and health economic decision modeling can be implemented, diagnosed, and interpreted in the evaluation of health interventions.
 
 Each module combines annotated R code with explanations of the research question, estimands, assumptions, diagnostic checks, results, and methodological limitations. The accompanying Quarto documents are written in German.
 
@@ -10,7 +10,7 @@ Each module combines annotated R code with explanations of the research question
 
 ## Available modules
 
-The six available analyses are organized into three complementary tracks: randomized evaluation and trial design, observational studies and causal inference, and survival analysis.
+The seven available analyses are organized into four complementary tracks: randomized evaluation and trial design, observational studies and causal inference, survival analysis, and health economic modeling.
 
 ### 01 · Randomized evaluation and trial design
 
@@ -43,6 +43,16 @@ This module extends the same synthetic observational study by examining **time t
 
 The module illustrates how adjustment for observed baseline characteristics may change results in nonrandomized studies, and why hazard ratios, cumulative incidence and absolute risk differences must be interpreted separately. Like the preceding observational analyses, it uses the shared synthetic CSV files and imports its own data.
 
+### 04 · Health economic modeling and cost-utility analysis
+
+This track connects the short-term evaluation of healthcare interventions with **long-term health economic decision modeling**. The model compares the same synthetic population under usual care and telemonitoring for heart failure over a ten-year horizon, from an approximate statutory health insurance (GKV) perspective.
+
+| Analysis | Focus | Methods and concepts | Files |
+| --- | --- | --- | --- |
+| **04.2 · Data-informed Markov cohort model** | Assessing the long-term costs and health outcomes of telemonitoring compared with usual care, using parameters estimated from synthetic observational data and explicit modeling assumptions | Stabilized, capped **IPTW** and exposure-adjusted Poisson estimation of hospitalization rate ratios; weighted **transition probability matrices**, state-specific costs and program fees; **Markov cohort simulation**, half-cycle correction, discounting, and quality-adjusted life years (**QALYs**); incremental cost-effectiveness ratios (**ICERs**), **net monetary benefit (NMB)**, illustrative cohort-level cost and QALY projections; deterministic scenario analysis, **probabilistic sensitivity analysis (PSA)**, cost-effectiveness plane, and cost-effectiveness acceptability curve (**CEAC**) | [Quarto source](analysis/04-health-economic-modeling/04-markov-empirical.qmd) · [HTML report](analysis/04-health-economic-modeling/04-markov-empirical.html) |
+
+Unlike a purely assumption-based model, this analysis uses synthetic person-level and hospital case data to estimate annual transitions, costs, and an exposure-adjusted hospitalization rate ratio. It then uses a structural modeling assumption to translate the estimated rate ratio into changes in transition probabilities. Long-term extrapolation, health-state utilities, mortality assumptions, and the illustrative willingness-to-pay threshold remain explicit model choices. The analysis is independently executable and demonstrates how uncertainty in inputs and model structure can influence economic conclusions.
+
 Where a rendered `.html` report is included alongside a `.qmd` source file, it can be downloaded and opened in a web browser. GitHub's file preview does not necessarily render HTML reports as a webpage.
 
 
@@ -60,7 +70,7 @@ The required R packages are listed in the individual `.qmd` files. To install th
 install.packages(c(
   "dplyr", "ggplot2", "knitr", "fixest", "modelsummary",
   "labelled", "vtable", "explore", "MatchIt", "cobalt", "broom",
-  "survival", "tidyr"
+  "survival", "tidyr", "readr"
 ))
 ```
 
@@ -76,6 +86,7 @@ For example:
 quarto render analysis/01-randomized-evaluation/01-cluster-rct-evaluation.qmd
 quarto render analysis/01-randomized-evaluation/02-rct-design-and-power.qmd
 quarto render analysis/03-survival-analysis/01-time-to-event.qmd
+quarto render analysis/04-health-economic-modeling/04-markov-empirical.qmd
 ```
 
 For the observational track, open the selected `.qmd` file in `analysis/02-observational-causal-inference/` and render it from RStudio or the command line. Quote command-line paths that contain spaces or special characters, for example:
@@ -99,6 +110,11 @@ quarto render "analysis/02-observational-causal-inference/01-poisson regression.
 - `data/03_ereigniszeit_2025.csv` — 2025 event and follow-up information.
 - `data/datenwoerterbuch.csv` — variable descriptions used to label the analyses.
 
+**Health economic modeling (04.2):**
+
+- Uses the synthetic baseline, person-year panel, and event-time files listed above.
+- `data/04_krankenhausfaelle.csv` — individual hospital cases, used for consistency checks and cost-related information. Hospital case costs are not added a second time to total health-insurance costs.
+
 **RCT design and power (01.2)** does not need external CSV files. It simulates its data from specified assumptions and uses a fixed random seed; runtime depends on the number of Monte Carlo repetitions.
 
 Keep these files in the `data/` folder: the Quarto scripts reference them through relative paths such as `../../data/`.
@@ -114,7 +130,9 @@ These modules are **methodological demonstrations, not real-world clinical evalu
 - Differences between **absolute changes in annualized individual rates** and **relative incidence rate ratios** matter, particularly when follow-up times vary. Mortality may also affect the interpretation of hospitalization outcomes.
 - In time-to-event analyses, a **hazard ratio is not a risk ratio**. Kaplan–Meier curves treating competing deaths as censored do not estimate the actual cumulative incidence of hospitalization; Aalen–Johansen estimation accounts for the competing event. Weighted results remain subject to the assumptions of propensity-score adjustment, including overlap, balance, and no relevant unmeasured confounding.
 
-The repository is intended for **methodological learning, reproducibility, and research training**, not for clinical decision-making.
+- The health economic analysis uses synthetic data and a simplified annual-state Markov structure. Estimated hospitalization rate ratios are not directly identified transition-hazard ratios; extrapolation, health utilities and the mapping of rate ratios to annual transitions depend on structural assumptions. The PSA represents specified parameter uncertainty, not all uncertainty in the causal estimates or model structure. The willingness-to-pay threshold is hypothetical, not an official German GKV decision threshold. The cohort-level cost projections are illustrative, not a full budget impact analysis.
+
+The repository is intended for **methodological learning, reproducibility, and research training**, not for clinical or reimbursement decision-making.
 
 ## Author
 

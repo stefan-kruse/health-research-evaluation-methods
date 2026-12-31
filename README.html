@@ -360,9 +360,9 @@ evaluation.</strong></p>
 <p>This repository contains applied analyses written in
 <strong>R</strong> and <strong>Quarto</strong>. It illustrates how
 randomized and observational study designs, statistical models, causal
-inference approaches, simulation methods, and time-to-event analyses can
-be implemented, diagnosed, and interpreted in the evaluation of health
-interventions.</p>
+inference approaches, simulation methods, time-to-event analyses, and
+health economic decision modeling can be implemented, diagnosed, and
+interpreted in the evaluation of health interventions.</p>
 <p>Each module combines annotated R code with explanations of the
 research question, estimands, assumptions, diagnostic checks, results,
 and methodological limitations. The accompanying Quarto documents are
@@ -373,9 +373,10 @@ Scenarios, parameters, and estimated intervention effects are
 illustrative.</p>
 <div id="available-modules" class="section level2">
 <h2>Available modules</h2>
-<p>The six available analyses are organized into three complementary
+<p>The seven available analyses are organized into four complementary
 tracks: randomized evaluation and trial design, observational studies
-and causal inference, and survival analysis.</p>
+and causal inference, survival analysis, and health economic
+modeling.</p>
 <div id="randomized-evaluation-and-trial-design" class="section level3">
 <h3>01 · Randomized evaluation and trial design</h3>
 <table>
@@ -550,6 +551,62 @@ characteristics may change results in nonrandomized studies, and why
 hazard ratios, cumulative incidence and absolute risk differences must
 be interpreted separately. Like the preceding observational analyses, it
 uses the shared synthetic CSV files and imports its own data.</p>
+</div>
+<div id="health-economic-modeling-and-cost-utility-analysis" class="section level3">
+<h3>04 · Health economic modeling and cost-utility analysis</h3>
+<p>This track connects the short-term evaluation of healthcare
+interventions with <strong>long-term health economic decision
+modeling</strong>. The model compares the same synthetic population
+under usual care and telemonitoring for heart failure over a ten-year
+horizon, from an approximate statutory health insurance (GKV)
+perspective.</p>
+<table>
+<colgroup>
+<col width="25%" />
+<col width="25%" />
+<col width="25%" />
+<col width="25%" />
+</colgroup>
+<thead>
+<tr class="header">
+<th>Analysis</th>
+<th>Focus</th>
+<th>Methods and concepts</th>
+<th>Files</th>
+</tr>
+</thead>
+<tbody>
+<tr class="odd">
+<td><strong>04.2 · Data-informed Markov cohort model</strong></td>
+<td>Assessing the long-term costs and health outcomes of telemonitoring
+compared with usual care, using parameters estimated from synthetic
+observational data and explicit modeling assumptions</td>
+<td>Stabilized, capped <strong>IPTW</strong> and exposure-adjusted
+Poisson estimation of hospitalization rate ratios; weighted
+<strong>transition probability matrices</strong>, state-specific costs
+and program fees; <strong>Markov cohort simulation</strong>, half-cycle
+correction, discounting, and quality-adjusted life years
+(<strong>QALYs</strong>); incremental cost-effectiveness ratios
+(<strong>ICERs</strong>), <strong>net monetary benefit (NMB)</strong>,
+illustrative cohort-level cost and QALY projections; deterministic
+scenario analysis, <strong>probabilistic sensitivity analysis
+(PSA)</strong>, cost-effectiveness plane, and cost-effectiveness
+acceptability curve (<strong>CEAC</strong>)</td>
+<td><a href="analysis/04-health-economic-modeling/04-markov-empirical.qmd">Quarto
+source</a> · <a href="analysis/04-health-economic-modeling/04-markov-empirical.html">HTML
+report</a></td>
+</tr>
+</tbody>
+</table>
+<p>Unlike a purely assumption-based model, this analysis uses synthetic
+person-level and hospital case data to estimate annual transitions,
+costs, and an exposure-adjusted hospitalization rate ratio. It then uses
+a structural modeling assumption to translate the estimated rate ratio
+into changes in transition probabilities. Long-term extrapolation,
+health-state utilities, mortality assumptions, and the illustrative
+willingness-to-pay threshold remain explicit model choices. The analysis
+is independently executable and demonstrates how uncertainty in inputs
+and model structure can influence economic conclusions.</p>
 <p>Where a rendered <code>.html</code> report is included alongside a
 <code>.qmd</code> source file, it can be downloaded and opened in a web
 browser. GitHub’s file preview does not necessarily render HTML reports
@@ -571,7 +628,7 @@ modules, run:</p>
 <pre class="r"><code>install.packages(c(
   &quot;dplyr&quot;, &quot;ggplot2&quot;, &quot;knitr&quot;, &quot;fixest&quot;, &quot;modelsummary&quot;,
   &quot;labelled&quot;, &quot;vtable&quot;, &quot;explore&quot;, &quot;MatchIt&quot;, &quot;cobalt&quot;, &quot;broom&quot;,
-  &quot;survival&quot;, &quot;tidyr&quot;
+  &quot;survival&quot;, &quot;tidyr&quot;, &quot;readr&quot;
 ))</code></pre>
 </div>
 <div id="running-the-analyses" class="section level3">
@@ -588,7 +645,8 @@ text.</li>
 <p>For example:</p>
 <pre class="bash"><code>quarto render analysis/01-randomized-evaluation/01-cluster-rct-evaluation.qmd
 quarto render analysis/01-randomized-evaluation/02-rct-design-and-power.qmd
-quarto render analysis/03-survival-analysis/01-time-to-event.qmd</code></pre>
+quarto render analysis/03-survival-analysis/01-time-to-event.qmd
+quarto render analysis/04-health-economic-modeling/04-markov-empirical.qmd</code></pre>
 <p>For the observational track, open the selected <code>.qmd</code> file
 in <code>analysis/02-observational-causal-inference/</code> and render
 it from RStudio or the command line. Quote command-line paths that
@@ -618,6 +676,15 @@ follow-up information.</li>
 <li><code>data/datenwoerterbuch.csv</code> — variable descriptions used
 to label the analyses.</li>
 </ul>
+<p><strong>Health economic modeling (04.2):</strong></p>
+<ul>
+<li>Uses the synthetic baseline, person-year panel, and event-time files
+listed above.</li>
+<li><code>data/04_krankenhausfaelle.csv</code> — individual hospital
+cases, used for consistency checks and cost-related information.
+Hospital case costs are not added a second time to total
+health-insurance costs.</li>
+</ul>
 <p><strong>RCT design and power (01.2)</strong> does not need external
 CSV files. It simulates its data from specified assumptions and uses a
 fixed random seed; runtime depends on the number of Monte Carlo
@@ -632,37 +699,47 @@ reference them through relative paths such as
 <p>These modules are <strong>methodological demonstrations, not
 real-world clinical evaluations</strong>:</p>
 <ul>
-<li>Simulated treatment effects, hospitalization rates, and ICCs are
-teaching assumptions, not estimates of clinical effectiveness.</li>
-<li><strong>Randomized and observational examples use different
+<li><p>Simulated treatment effects, hospitalization rates, and ICCs are
+teaching assumptions, not estimates of clinical effectiveness.</p></li>
+<li><p><strong>Randomized and observational examples use different
 synthetic datasets</strong> and should not be interpreted as alternative
-estimates from the same experiment.</li>
-<li>In the cluster-RCT analyses, treatment assignment is randomized at
-the <strong>practice level</strong>, and inference must account for that
-clustering. The power module also examines empirical Type I error
+estimates from the same experiment.</p></li>
+<li><p>In the cluster-RCT analyses, treatment assignment is randomized
+at the <strong>practice level</strong>, and inference must account for
+that clustering. The power module also examines empirical Type I error
 because conventional inference may be imperfect with relatively few
-clusters.</li>
-<li>The observational analyses depend on stronger identifying
+clusters.</p></li>
+<li><p>The observational analyses depend on stronger identifying
 assumptions: regression adjustment and propensity-score methods cannot
 rule out residual or unmeasured confounding; DiD additionally relies on
 <strong>parallel untreated trends</strong> and the absence of relevant
-differential shocks.</li>
-<li>Differences between <strong>absolute changes in annualized
+differential shocks.</p></li>
+<li><p>Differences between <strong>absolute changes in annualized
 individual rates</strong> and <strong>relative incidence rate
 ratios</strong> matter, particularly when follow-up times vary.
 Mortality may also affect the interpretation of hospitalization
-outcomes.</li>
-<li>In time-to-event analyses, a <strong>hazard ratio is not a risk
+outcomes.</p></li>
+<li><p>In time-to-event analyses, a <strong>hazard ratio is not a risk
 ratio</strong>. Kaplan–Meier curves treating competing deaths as
 censored do not estimate the actual cumulative incidence of
 hospitalization; Aalen–Johansen estimation accounts for the competing
 event. Weighted results remain subject to the assumptions of
 propensity-score adjustment, including overlap, balance, and no relevant
-unmeasured confounding.</li>
+unmeasured confounding.</p></li>
+<li><p>The health economic analysis uses synthetic data and a simplified
+annual-state Markov structure. Estimated hospitalization rate ratios are
+not directly identified transition-hazard ratios; extrapolation, health
+utilities and the mapping of rate ratios to annual transitions depend on
+structural assumptions. The PSA represents specified parameter
+uncertainty, not all uncertainty in the causal estimates or model
+structure. The willingness-to-pay threshold is hypothetical, not an
+official German GKV decision threshold. The cohort-level cost
+projections are illustrative, not a full budget impact
+analysis.</p></li>
 </ul>
 <p>The repository is intended for <strong>methodological learning,
-reproducibility, and research training</strong>, not for clinical
-decision-making.</p>
+reproducibility, and research training</strong>, not for clinical or
+reimbursement decision-making.</p>
 </div>
 <div id="author" class="section level2">
 <h2>Author</h2>
